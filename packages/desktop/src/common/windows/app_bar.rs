@@ -3,13 +3,22 @@ use tauri::{PhysicalPosition, PhysicalSize};
 use tracing::info;
 use windows::Win32::{
   Foundation::{HWND, RECT},
-  UI::Shell::{
-    SHAppBarMessage, ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_NEW,
-    ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, APPBARDATA,
+  UI::{
+    Shell::{
+      SHAppBarMessage, ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_NEW,
+      ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, APPBARDATA,
+    },
+    WindowsAndMessaging::WM_APP,
   },
 };
 
+use super::docked_z_order;
 use crate::widget_pack::DockEdge;
+
+/// Custom window message registered as the Win32 AppBar `uCallbackMessage`
+/// so Windows Shell can deliver `ABN_FULLSCREENAPP` and related
+/// notifications to docked bars.
+pub const APPBAR_CALLBACK_MESSAGE: u32 = WM_APP + 0x42;
 
 pub fn create_app_bar(
   window_handle: isize,
@@ -29,7 +38,7 @@ pub fn create_app_bar(
   let mut data = APPBARDATA {
     cbSize: std::mem::size_of::<APPBARDATA>() as u32,
     hWnd: HWND(window_handle as _),
-    uCallbackMessage: 0,
+    uCallbackMessage: APPBAR_CALLBACK_MESSAGE,
     uEdge: match edge {
       DockEdge::Left => ABE_LEFT,
       DockEdge::Top => ABE_TOP,
@@ -101,11 +110,12 @@ pub fn create_app_bar(
 /// Note that this does not error if handle is invalid.
 pub fn remove_app_bar(handle: isize) -> anyhow::Result<()> {
   info!("Removing app bar for {:?}.", handle);
+  docked_z_order::unregister_docked_bar(handle);
 
   let mut abd = APPBARDATA {
     cbSize: std::mem::size_of::<APPBARDATA>() as u32,
     hWnd: HWND(handle as _),
-    uCallbackMessage: 0,
+    uCallbackMessage: APPBAR_CALLBACK_MESSAGE,
     ..Default::default()
   };
 

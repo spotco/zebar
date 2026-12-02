@@ -1,0 +1,1519 @@
+use std::{
+  collections::HashSet,
+  ffi::c_void,
+  mem::size_of,
+  sync::{mpsc, Mutex, OnceLock},
+  thread,
+};
+
+use tracing::debug;
+use windows::Win32::{
+  Foundation::{BOOL, HWND, LPARAM, LRESULT, RECT, WPARAM},
+  Graphics::{
+    Dwm::{
+      DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+    },
+    Gdi::{
+      GetMonitorInfoW, MonitorFromWindow, MONITORINFO,
+      MONITOR_DEFAULTTONEAREST,
+    },
+  },
+  System::Threading::GetCurrentThreadId,
+  UI::{
+    Accessibility::{SetWinEventHook, HWINEVENTHOOK},
+    Shell::{
+      DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass,
+      ABN_FULLSCREENAPP,
+    },
+    WindowsAndMessaging::{
+      DispatchMessageW, GetClassNameW, GetForegroundWindow, GetMessageW,
+      GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
+      GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+      KillTimer, PostThreadMessageW, SendMessageTimeoutW, SetTimer,
+      SetWindowPos, TranslateMessage, CHILDID_SELF, EVENT_OBJECT_DESTROY,
+      EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW,
+      EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+      EVENT_SYSTEM_MINIMIZESTART, GWL_EXSTYLE, GW_HWNDNEXT, HWND_BOTTOM,
+      HWND_NOTOPMOST, HWND_TOPMOST, MSG, OBJID_WINDOW, SMTO_ABORTIFHUNG,
+      SMTO_BLOCK, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE,
+      SWP_NOSIZE, SWP_NOZORDER, WINDOWPOS, WINEVENT_OUTOFCONTEXT, WM_APP,
+      WM_NCDESTROY, WM_NULL, WM_TIMER, WM_WINDOWPOSCHANGED, WS_EX_TOPMOST,
+    },
+  },
+};
+
+use super::APPBAR_CALLBACK_MESSAGE;
+use crate::widget_pack::ZOrder;
+
+const DOCKED_BAR_SUBCLASS_ID: usize = 0x5A42_4152;
+const WM_RECONCILE_IMMEDIATE: u32 = WM_APP + 0x101;
+const WM_RECONCILE_DEBOUNCED: u32 = WM_APP + 0x102;
+const SETTLE_TIMER_MS: u32 = 35;
+const DEBOUNCE_TIMER_MS: u32 = 50;
+const FULLSCREEN_EDGE_TOLERANCE_PX: i32 = 2;
+
+static DOCKED_BARS: OnceLock<Mutex<HashSet<isize>>> = OnceLock::new();
+static APPLYING_BARS: OnceLock<Mutex<HashSet<isize>>> = OnceLock::new();
+static WATCHER_THREAD_ID: OnceLock<u32> = OnceLock::new();
+
+fn docked_bars() -> &'static Mutex<HashSet<isize>> {
+  DOCKED_BARS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn applying_bars() -> &'static Mutex<HashSet<isize>> {
+  APPLYING_BARS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScreenRect {
+  pub left: i32,
+  pub top: i32,
+  pub right: i32,
+  pub bottom: i32,
+}
+
+impl ScreenRect {
+  pub const fn new(left: i32, top: i32, right: i32, bottom: i32) -> Self {
+    Self {
+      left,
+      top,
+      right,
+      bottom,
+    }
+  }
+
+  pub const fn width(&self) -> i32 {
+    self.right - self.left
+  }
+
+  pub const fn height(&self) -> i32 {
+    self.bottom - self.top
+  }
+
+  pub const fn is_empty(&self) -> bool {
+    self.width() <= 0 || self.height() <= 0
+  }
+
+  pub const fn overlaps(&self, other: &Self) -> bool {
+    !self.is_empty()
+      && !other.is_empty()
+      && self.left < other.right
+      && self.right > other.left
+      && self.top < other.bottom
+      && self.bottom > other.top
+  }
+
+  pub const fn covers_with_tolerance(
+    &self,
+    other: &Self,
+    tolerance: i32,
+  ) -> bool {
+    !self.is_empty()
+      && !other.is_empty()
+      && self.left <= other.left + tolerance
+      && self.top <= other.top + tolerance
+      && self.right >= other.right - tolerance
+      && self.bottom >= other.bottom - tolerance
+  }
+}
+
+impl From<RECT> for ScreenRect {
+  fn from(rect: RECT) -> Self {
+    Self::new(rect.left, rect.top, rect.right, rect.bottom)
+  }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObservedWindow {
+  pub hwnd: isize,
+  pub rect: ScreenRect,
+  pub is_topmost: bool,
+  pub is_visible: bool,
+  pub is_minimized: bool,
+  pub is_cloaked: bool,
+  pub is_shell_or_desktop: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DockedBarSnapshot {
+  pub bar_hwnd: isize,
+  pub bar_rect: ScreenRect,
+  pub monitor_rect: ScreenRect,
+  pub foreground_hwnd: Option<isize>,
+  pub windows_top_to_bottom: Vec<ObservedWindow>,
+  pub excluded_bar_hwnds: Vec<isize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DockedBarAction {
+  NoOp,
+  YieldBehindFocusedFullscreen {
+    fullscreen_hwnd: isize,
+    fullscreen_is_topmost: bool,
+  },
+  PromoteAboveUnfocusedFullscreen {
+    /// Candidate unrelated topmost windows above `target_fullscreen`,
+    /// ordered from lowest (closest to `target_fullscreen`) to highest.
+    /// Placing the bar after the first accepted candidate keeps unrelated
+    /// topmost windows above the bar while keeping the bar above the
+    /// unfocused fullscreen window.
+    anchor_candidates: Vec<isize>,
+    target_fullscreen: isize,
+  },
+  RestoreNormal,
+}
+
+pub fn is_fullscreen_covering_monitor(
+  window: &ObservedWindow,
+  monitor_rect: &ScreenRect,
+  bar_rect: &ScreenRect,
+) -> bool {
+  window.is_visible
+    && !window.is_minimized
+    && !window.is_cloaked
+    && !window.is_shell_or_desktop
+    && window.rect.overlaps(bar_rect)
+    && window
+      .rect
+      .covers_with_tolerance(monitor_rect, FULLSCREEN_EDGE_TOLERANCE_PX)
+}
+
+/// Computes the minimal z-order adjustment for one docked `zOrder: normal`
+/// AppBar on its monitor.
+///
+/// - When a fullscreen window covering this bar's monitor owns foreground,
+///   the bar yields behind it (non-topmost) so the focused game covers the
+///   bar.
+/// - When no fullscreen window covering this bar's monitor owns foreground
+///   but at least one visible fullscreen window covers this monitor, the
+///   bar is promoted into the topmost band directly above that unfocused
+///   fullscreen window (and below unrelated topmost windows above it)
+///   without activating or demoting any other window.
+/// - When no visible fullscreen window covers this monitor, a temporarily
+///   promoted bar returns to non-topmost (`zOrder: normal`).
+pub fn compute_docked_bar_action(
+  snapshot: &DockedBarSnapshot,
+) -> DockedBarAction {
+  let Some((bar_rank, bar_window)) = snapshot
+    .windows_top_to_bottom
+    .iter()
+    .enumerate()
+    .find(|(_, w)| w.hwnd == snapshot.bar_hwnd)
+  else {
+    return DockedBarAction::NoOp;
+  };
+
+  if !bar_window.is_visible || bar_window.is_cloaked {
+    return DockedBarAction::NoOp;
+  }
+
+  let Some(foreground_hwnd) = snapshot.foreground_hwnd else {
+    return DockedBarAction::NoOp;
+  };
+
+  let fullscreen_windows: Vec<(usize, &ObservedWindow)> = snapshot
+    .windows_top_to_bottom
+    .iter()
+    .enumerate()
+    .filter(|(_, w)| {
+      w.hwnd != snapshot.bar_hwnd
+        && !snapshot.excluded_bar_hwnds.contains(&w.hwnd)
+        && is_fullscreen_covering_monitor(
+          w,
+          &snapshot.monitor_rect,
+          &snapshot.bar_rect,
+        )
+    })
+    .collect();
+
+  if let Some(&(fg_rank, fg_window)) = fullscreen_windows
+    .iter()
+    .find(|(_, w)| w.hwnd == foreground_hwnd)
+  {
+    if !bar_window.is_topmost && bar_rank > fg_rank {
+      return DockedBarAction::NoOp;
+    }
+
+    return DockedBarAction::YieldBehindFocusedFullscreen {
+      fullscreen_hwnd: fg_window.hwnd,
+      fullscreen_is_topmost: fg_window.is_topmost,
+    };
+  }
+
+  if let Some(&(top_fs_rank, top_fs)) = fullscreen_windows.first() {
+    if bar_window.is_topmost && bar_rank < top_fs_rank {
+      return DockedBarAction::NoOp;
+    }
+
+    let fullscreen_set: HashSet<isize> =
+      fullscreen_windows.iter().map(|(_, w)| w.hwnd).collect();
+    let anchor_candidates: Vec<isize> = snapshot.windows_top_to_bottom
+      [..top_fs_rank]
+      .iter()
+      .rev()
+      .filter(|w| {
+        w.hwnd != snapshot.bar_hwnd
+          && !snapshot.excluded_bar_hwnds.contains(&w.hwnd)
+          && w.is_topmost
+          && w.is_visible
+          && !w.is_cloaked
+          && !w.is_minimized
+          && !w.is_shell_or_desktop
+          && !fullscreen_set.contains(&w.hwnd)
+          && w.rect.overlaps(&snapshot.bar_rect)
+      })
+      .map(|w| w.hwnd)
+      .collect();
+
+    return DockedBarAction::PromoteAboveUnfocusedFullscreen {
+      anchor_candidates,
+      target_fullscreen: top_fs.hwnd,
+    };
+  }
+
+  if bar_window.is_topmost {
+    DockedBarAction::RestoreNormal
+  } else {
+    DockedBarAction::NoOp
+  }
+}
+
+/// Returns whether a widget should participate in dynamic docked-AppBar
+/// z-order management.
+///
+/// Only edge-docked widgets with default (`ZOrder::Normal`) stacking
+/// participate; explicit `ZOrder::TopMost`, `ZOrder::BottomMost`, and
+/// undocked widgets keep their configured static z-order.
+pub const fn should_manage_docked_bar_z_order(
+  dock_to_edge_enabled: bool,
+  z_order: &ZOrder,
+) -> bool {
+  dock_to_edge_enabled && matches!(z_order, ZOrder::Normal)
+}
+
+/// Registers a docked `zOrder: normal` AppBar HWND for dynamic z-order
+/// management and schedules an initial reconciliation.
+///
+/// Must be accompanied by [`install_docked_bar_subclass`] on the HWND's
+/// owning UI thread so AppBar callbacks (`ABN_FULLSCREENAPP`) and external
+/// z-order changes (`WM_WINDOWPOSCHANGED`) are observed.
+pub fn register_docked_bar(window_handle: isize) {
+  {
+    let mut bars = docked_bars()
+      .lock()
+      .unwrap_or_else(|poison| poison.into_inner());
+    bars.insert(window_handle);
+  }
+
+  ensure_watcher_thread();
+  request_reconcile(WM_RECONCILE_IMMEDIATE);
+}
+
+/// Installs the Win32 subclass on a docked bar HWND.
+///
+/// Must be called on the thread that created `window_handle`.
+pub fn install_docked_bar_subclass(window_handle: isize) {
+  let hwnd = HWND(window_handle as *mut c_void);
+  if !unsafe { IsWindow(hwnd) }.as_bool() {
+    return;
+  }
+
+  let _ = unsafe {
+    SetWindowSubclass(
+      hwnd,
+      Some(docked_bar_subclass_proc),
+      DOCKED_BAR_SUBCLASS_ID,
+      0,
+    )
+  };
+}
+
+/// Unregisters a docked bar HWND from dynamic z-order management.
+pub fn unregister_docked_bar(window_handle: isize) {
+  {
+    let mut bars = docked_bars()
+      .lock()
+      .unwrap_or_else(|poison| poison.into_inner());
+    bars.remove(&window_handle);
+  }
+
+  let hwnd = HWND(window_handle as *mut c_void);
+  if unsafe { IsWindow(hwnd) }.as_bool() {
+    let owner_tid = unsafe { GetWindowThreadProcessId(hwnd, None) };
+    if owner_tid != 0 && owner_tid == unsafe { GetCurrentThreadId() } {
+      let _ = unsafe {
+        RemoveWindowSubclass(
+          hwnd,
+          Some(docked_bar_subclass_proc),
+          DOCKED_BAR_SUBCLASS_ID,
+        )
+      };
+    }
+  }
+}
+
+/// Reconciles one docked bar HWND against the live Win32 window list using
+/// the supplied foreground HWND (or `live_foreground_hwnd()` in
+/// production).
+pub fn reconcile_docked_bar_with_foreground(
+  bar_hwnd: isize,
+  foreground_hwnd: Option<isize>,
+) -> DockedBarAction {
+  let excluded_bars: Vec<isize> = docked_bars()
+    .lock()
+    .unwrap_or_else(|poison| poison.into_inner())
+    .iter()
+    .copied()
+    .collect();
+
+  let Some(snapshot) =
+    snapshot_for_bar(bar_hwnd, foreground_hwnd, &excluded_bars)
+  else {
+    return DockedBarAction::NoOp;
+  };
+
+  let action = compute_docked_bar_action(&snapshot);
+  if action != DockedBarAction::NoOp {
+    debug!(
+      "Docked bar {:?} z-order action={:?} (fg={:?})",
+      bar_hwnd, action, foreground_hwnd
+    );
+    apply_docked_bar_action(bar_hwnd, &action);
+  }
+  action
+}
+
+fn reconcile_all_docked_bars() {
+  let bars: Vec<isize> = {
+    let mut guard = docked_bars()
+      .lock()
+      .unwrap_or_else(|poison| poison.into_inner());
+    guard
+      .retain(|&h| unsafe { IsWindow(HWND(h as *mut c_void)) }.as_bool());
+    guard.iter().copied().collect()
+  };
+
+  if bars.is_empty() {
+    return;
+  }
+
+  let fg = live_foreground_hwnd();
+  for bar_hwnd in bars {
+    reconcile_docked_bar_with_foreground(bar_hwnd, fg);
+  }
+}
+
+fn live_foreground_hwnd() -> Option<isize> {
+  let hwnd = unsafe { GetForegroundWindow() };
+  if hwnd.0.is_null() {
+    None
+  } else {
+    Some(hwnd.0 as isize)
+  }
+}
+
+fn ensure_watcher_thread() -> u32 {
+  *WATCHER_THREAD_ID.get_or_init(|| {
+    let (tx, rx) = mpsc::channel();
+    let _ = thread::Builder::new()
+      .name("zebar-docked-z-order".to_string())
+      .spawn(move || watcher_thread_main(tx));
+    rx.recv().unwrap_or(0)
+  })
+}
+
+fn request_reconcile(msg: u32) {
+  let tid = ensure_watcher_thread();
+  if tid != 0 {
+    let _ = unsafe { PostThreadMessageW(tid, msg, WPARAM(0), LPARAM(0)) };
+  }
+}
+
+fn watcher_thread_main(ready_tx: mpsc::Sender<u32>) {
+  let tid = unsafe { GetCurrentThreadId() };
+
+  // Create the thread's message queue before installing hooks or
+  // publishing `tid`.
+  let mut msg = MSG::default();
+  unsafe {
+    let _ = windows::Win32::UI::WindowsAndMessaging::PeekMessageW(
+      &mut msg,
+      HWND(std::ptr::null_mut()),
+      0,
+      0,
+      windows::Win32::UI::WindowsAndMessaging::PM_NOREMOVE,
+    );
+  }
+
+  let _hooks = unsafe {
+    [
+      SetWinEventHook(
+        EVENT_SYSTEM_FOREGROUND,
+        EVENT_SYSTEM_FOREGROUND,
+        None,
+        Some(win_event_proc),
+        0,
+        0,
+        WINEVENT_OUTOFCONTEXT,
+      ),
+      SetWinEventHook(
+        EVENT_SYSTEM_MINIMIZESTART,
+        EVENT_SYSTEM_MINIMIZEEND,
+        None,
+        Some(win_event_proc),
+        0,
+        0,
+        WINEVENT_OUTOFCONTEXT,
+      ),
+      SetWinEventHook(
+        EVENT_OBJECT_DESTROY,
+        EVENT_OBJECT_HIDE,
+        None,
+        Some(win_event_proc),
+        0,
+        0,
+        WINEVENT_OUTOFCONTEXT,
+      ),
+      SetWinEventHook(
+        EVENT_OBJECT_LOCATIONCHANGE,
+        EVENT_OBJECT_LOCATIONCHANGE,
+        None,
+        Some(win_event_proc),
+        0,
+        0,
+        WINEVENT_OUTOFCONTEXT,
+      ),
+    ]
+  };
+
+  let _ = ready_tx.send(tid);
+
+  let mut settle_timer_id: usize = 0;
+  let mut debounce_timer_id: usize = 0;
+
+  while unsafe { GetMessageW(&mut msg, HWND(std::ptr::null_mut()), 0, 0) }
+    .as_bool()
+  {
+    match msg.message {
+      WM_RECONCILE_IMMEDIATE => {
+        reconcile_all_docked_bars();
+        if settle_timer_id != 0 {
+          let _ = unsafe { KillTimer(None, settle_timer_id) };
+        }
+        settle_timer_id =
+          unsafe { SetTimer(None, 0, SETTLE_TIMER_MS, None) };
+      }
+      WM_RECONCILE_DEBOUNCED => {
+        if debounce_timer_id == 0 {
+          debounce_timer_id =
+            unsafe { SetTimer(None, 0, DEBOUNCE_TIMER_MS, None) };
+        }
+      }
+      WM_TIMER => {
+        let timer_id = msg.wParam.0;
+        if timer_id == settle_timer_id {
+          let _ = unsafe { KillTimer(None, settle_timer_id) };
+          settle_timer_id = 0;
+          reconcile_all_docked_bars();
+        } else if timer_id == debounce_timer_id {
+          let _ = unsafe { KillTimer(None, debounce_timer_id) };
+          debounce_timer_id = 0;
+          reconcile_all_docked_bars();
+        }
+      }
+      _ => unsafe {
+        let _ = TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+      },
+    }
+  }
+}
+
+unsafe extern "system" fn win_event_proc(
+  _hook: HWINEVENTHOOK,
+  event: u32,
+  hwnd: HWND,
+  id_object: i32,
+  id_child: i32,
+  _event_thread: u32,
+  _event_time: u32,
+) {
+  if event == EVENT_SYSTEM_FOREGROUND
+    || event == EVENT_SYSTEM_MINIMIZESTART
+    || event == EVENT_SYSTEM_MINIMIZEEND
+  {
+    request_reconcile(WM_RECONCILE_IMMEDIATE);
+    return;
+  }
+
+  if id_object != OBJID_WINDOW.0
+    || id_child != CHILDID_SELF as i32
+    || hwnd.0.is_null()
+  {
+    return;
+  }
+
+  let raw_hwnd = hwnd.0 as isize;
+  let is_tracked_bar = docked_bars()
+    .lock()
+    .map(|bars| bars.contains(&raw_hwnd))
+    .unwrap_or(false);
+  if is_tracked_bar {
+    return;
+  }
+
+  if event == EVENT_OBJECT_DESTROY
+    || event == EVENT_OBJECT_SHOW
+    || event == EVENT_OBJECT_HIDE
+    || event == EVENT_OBJECT_LOCATIONCHANGE
+  {
+    request_reconcile(WM_RECONCILE_DEBOUNCED);
+  }
+}
+
+unsafe extern "system" fn docked_bar_subclass_proc(
+  hwnd: HWND,
+  msg: u32,
+  wparam: WPARAM,
+  lparam: LPARAM,
+  _uid_subclass: usize,
+  _dw_ref_data: usize,
+) -> LRESULT {
+  let raw_hwnd = hwnd.0 as isize;
+
+  if msg == APPBAR_CALLBACK_MESSAGE {
+    if wparam.0 as u32 == ABN_FULLSCREENAPP {
+      request_reconcile(WM_RECONCILE_IMMEDIATE);
+    }
+  } else if msg == WM_WINDOWPOSCHANGED && lparam.0 != 0 {
+    let wp = &*(lparam.0 as *const WINDOWPOS);
+    let z_order_changed = (wp.flags & SWP_NOZORDER).0 == 0;
+    let self_applying = applying_bars()
+      .lock()
+      .map(|bars| bars.contains(&raw_hwnd))
+      .unwrap_or(false);
+    if z_order_changed && !self_applying {
+      request_reconcile(WM_RECONCILE_DEBOUNCED);
+    }
+  } else if msg == WM_NCDESTROY {
+    if let Ok(mut bars) = docked_bars().lock() {
+      bars.remove(&raw_hwnd);
+    }
+    let _ = RemoveWindowSubclass(
+      hwnd,
+      Some(docked_bar_subclass_proc),
+      DOCKED_BAR_SUBCLASS_ID,
+    );
+  }
+
+  DefSubclassProc(hwnd, msg, wparam, lparam)
+}
+
+fn is_shell_or_desktop_class(class_name: &str) -> bool {
+  matches!(
+    class_name,
+    "Progman"
+      | "WorkerW"
+      | "Shell_TrayWnd"
+      | "Shell_SecondaryTrayWnd"
+      | "NotifyIconOverflowWindow"
+      | "EdgeUiInputTopWndClass"
+      | "DummyDwmListenerWindow"
+      | "MultitaskingViewFrame"
+      | "TaskSwitcherWnd"
+  )
+}
+
+fn window_class_name(hwnd: HWND) -> String {
+  let mut buf = [0u16; 128];
+  let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+  if len <= 0 {
+    String::new()
+  } else {
+    String::from_utf16_lossy(&buf[..len as usize])
+  }
+}
+
+fn is_window_topmost(hwnd: HWND) -> bool {
+  unsafe { IsWindow(hwnd) }.as_bool()
+    && (unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) }
+      & WS_EX_TOPMOST.0 as isize)
+      != 0
+}
+
+fn is_window_cloaked(hwnd: HWND) -> bool {
+  let mut cloaked: u32 = 0;
+  let ok = unsafe {
+    DwmGetWindowAttribute(
+      hwnd,
+      DWMWA_CLOAKED,
+      (&mut cloaked as *mut u32).cast::<c_void>(),
+      size_of::<u32>() as u32,
+    )
+  };
+  ok.is_ok() && cloaked != 0
+}
+
+fn visible_window_rect(hwnd: HWND) -> Option<ScreenRect> {
+  let mut rect = RECT::default();
+  let dwm_ok = unsafe {
+    DwmGetWindowAttribute(
+      hwnd,
+      DWMWA_EXTENDED_FRAME_BOUNDS,
+      (&mut rect as *mut RECT).cast::<c_void>(),
+      size_of::<RECT>() as u32,
+    )
+  };
+  if dwm_ok.is_ok() {
+    let sr = ScreenRect::from(rect);
+    if !sr.is_empty() {
+      return Some(sr);
+    }
+  }
+
+  let mut win_rect = RECT::default();
+  if unsafe { GetWindowRect(hwnd, &mut win_rect) }.is_ok() {
+    let sr = ScreenRect::from(win_rect);
+    if !sr.is_empty() {
+      return Some(sr);
+    }
+  }
+
+  None
+}
+
+fn monitor_rect_for_window(hwnd: HWND) -> Option<ScreenRect> {
+  let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+  if hmon.0.is_null() {
+    return None;
+  }
+  let mut info = MONITORINFO {
+    cbSize: size_of::<MONITORINFO>() as u32,
+    ..Default::default()
+  };
+  let ok: BOOL = unsafe { GetMonitorInfoW(hmon, &mut info) };
+  if !ok.as_bool() {
+    return None;
+  }
+  Some(ScreenRect::from(info.rcMonitor))
+}
+
+fn snapshot_for_bar(
+  bar_hwnd: isize,
+  foreground_hwnd: Option<isize>,
+  excluded_bars: &[isize],
+) -> Option<DockedBarSnapshot> {
+  let bar = HWND(bar_hwnd as *mut c_void);
+  if !unsafe { IsWindow(bar) }.as_bool() {
+    return None;
+  }
+
+  let bar_rect = visible_window_rect(bar)?;
+  let monitor_rect = monitor_rect_for_window(bar)?;
+
+  let mut windows_top_to_bottom = Vec::new();
+  let mut cur = unsafe { GetTopWindow(None) }.ok()?;
+
+  while !cur.0.is_null() {
+    let raw = cur.0 as isize;
+    let is_bar = raw == bar_hwnd;
+    let is_visible = unsafe { IsWindowVisible(cur) }.as_bool();
+
+    if is_bar || is_visible {
+      let is_minimized = unsafe { IsIconic(cur) }.as_bool();
+      let is_cloaked = is_window_cloaked(cur);
+      if is_bar || (!is_minimized && !is_cloaked) {
+        if let Some(rect) = visible_window_rect(cur) {
+          let class_name = if is_bar {
+            String::new()
+          } else {
+            window_class_name(cur)
+          };
+          windows_top_to_bottom.push(ObservedWindow {
+            hwnd: raw,
+            rect,
+            is_topmost: is_window_topmost(cur),
+            is_visible,
+            is_minimized,
+            is_cloaked,
+            is_shell_or_desktop: !is_bar
+              && is_shell_or_desktop_class(&class_name),
+          });
+        }
+      }
+    }
+
+    cur = match unsafe { GetWindow(cur, GW_HWNDNEXT) } {
+      Ok(next) => next,
+      Err(_) => break,
+    };
+  }
+
+  Some(DockedBarSnapshot {
+    bar_hwnd,
+    bar_rect,
+    monitor_rect,
+    foreground_hwnd,
+    windows_top_to_bottom,
+    excluded_bar_hwnds: excluded_bars.to_vec(),
+  })
+}
+
+fn native_rank(target: isize) -> Option<usize> {
+  let mut cur = unsafe { GetTopWindow(None) }.ok()?;
+  let mut rank = 0usize;
+  while !cur.0.is_null() {
+    if cur.0 as isize == target {
+      return Some(rank);
+    }
+    cur = match unsafe { GetWindow(cur, GW_HWNDNEXT) } {
+      Ok(next) => next,
+      Err(_) => break,
+    };
+    rank += 1;
+  }
+  None
+}
+
+fn window_is_above(upper: isize, lower: isize) -> bool {
+  matches!(
+    (native_rank(upper), native_rank(lower)),
+    (Some(u), Some(l)) if u < l
+  )
+}
+
+struct ApplyingGuard(isize);
+
+impl ApplyingGuard {
+  fn new(hwnd: isize) -> Self {
+    if let Ok(mut bars) = applying_bars().lock() {
+      bars.insert(hwnd);
+    }
+    Self(hwnd)
+  }
+}
+
+impl Drop for ApplyingGuard {
+  fn drop(&mut self) {
+    if let Ok(mut bars) = applying_bars().lock() {
+      bars.remove(&self.0);
+    }
+  }
+}
+
+fn hwnd_is_responsive(hwnd: HWND) -> bool {
+  if !unsafe { IsWindow(hwnd) }.as_bool() {
+    return false;
+  }
+  let owner_tid = unsafe { GetWindowThreadProcessId(hwnd, None) };
+  if owner_tid == 0 {
+    return false;
+  }
+  if owner_tid == unsafe { GetCurrentThreadId() } {
+    return true;
+  }
+  let mut result: usize = 0;
+  unsafe {
+    SendMessageTimeoutW(
+      hwnd,
+      WM_NULL,
+      WPARAM(0),
+      LPARAM(0),
+      SMTO_ABORTIFHUNG | SMTO_BLOCK,
+      50,
+      Some(&mut result),
+    )
+    .0 != 0
+  }
+}
+
+pub fn apply_docked_bar_action(bar_hwnd: isize, action: &DockedBarAction) {
+  let bar = HWND(bar_hwnd as *mut c_void);
+  if !unsafe { IsWindow(bar) }.as_bool() {
+    return;
+  }
+
+  let _guard = ApplyingGuard::new(bar_hwnd);
+  let mut flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+  let bar_tid = unsafe { GetWindowThreadProcessId(bar, None) };
+  let is_cross_thread =
+    bar_tid != 0 && bar_tid != unsafe { GetCurrentThreadId() };
+  if is_cross_thread {
+    flags |= SWP_ASYNCWINDOWPOS;
+  }
+
+  match action {
+    DockedBarAction::NoOp => {}
+    DockedBarAction::YieldBehindFocusedFullscreen {
+      fullscreen_hwnd,
+      fullscreen_is_topmost,
+    } => {
+      if *fullscreen_is_topmost {
+        let _ =
+          unsafe { SetWindowPos(bar, HWND_NOTOPMOST, 0, 0, 0, 0, flags) };
+      } else {
+        let fs = HWND(*fullscreen_hwnd as *mut c_void);
+        let placed =
+          unsafe { SetWindowPos(bar, fs, 0, 0, 0, 0, flags) }.is_ok();
+        if !is_cross_thread
+          && (!placed
+            || is_window_topmost(bar)
+            || !window_is_above(*fullscreen_hwnd, bar_hwnd))
+        {
+          let _ = unsafe {
+            SetWindowPos(bar, HWND_NOTOPMOST, 0, 0, 0, 0, flags)
+          };
+          if unsafe { SetWindowPos(bar, fs, 0, 0, 0, 0, flags) }.is_err() {
+            let _ =
+              unsafe { SetWindowPos(bar, HWND_BOTTOM, 0, 0, 0, 0, flags) };
+          }
+        }
+      }
+    }
+    DockedBarAction::PromoteAboveUnfocusedFullscreen {
+      anchor_candidates,
+      target_fullscreen,
+    } => {
+      if !is_window_topmost(bar) {
+        let _ =
+          unsafe { SetWindowPos(bar, HWND_TOPMOST, 0, 0, 0, 0, flags) };
+      }
+
+      let mut anchored = false;
+      for &anchor in anchor_candidates {
+        let anchor_hwnd = HWND(anchor as *mut c_void);
+        if !hwnd_is_responsive(anchor_hwnd) {
+          continue;
+        }
+        let placed =
+          unsafe { SetWindowPos(bar, anchor_hwnd, 0, 0, 0, 0, flags) }
+            .is_ok();
+        if placed
+          && (is_cross_thread
+            || (is_window_topmost(bar)
+              && window_is_above(bar_hwnd, *target_fullscreen)
+              && window_is_above(anchor, bar_hwnd)))
+        {
+          anchored = true;
+          break;
+        }
+      }
+
+      if !anchored
+        && !is_cross_thread
+        && (!is_window_topmost(bar)
+          || !window_is_above(bar_hwnd, *target_fullscreen))
+      {
+        let _ =
+          unsafe { SetWindowPos(bar, HWND_TOPMOST, 0, 0, 0, 0, flags) };
+      }
+    }
+    DockedBarAction::RestoreNormal => {
+      let _ =
+        unsafe { SetWindowPos(bar, HWND_NOTOPMOST, 0, 0, 0, 0, flags) };
+    }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use windows::{
+    core::PCWSTR,
+    Win32::UI::WindowsAndMessaging::{
+      CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW,
+      UnregisterClassW, HWND_TOP, WNDCLASSW, WS_EX_NOACTIVATE,
+      WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+    },
+  };
+
+  use super::*;
+
+  fn obs(
+    hwnd: isize,
+    rect: ScreenRect,
+    is_topmost: bool,
+  ) -> ObservedWindow {
+    ObservedWindow {
+      hwnd,
+      rect,
+      is_topmost,
+      is_visible: true,
+      is_minimized: false,
+      is_cloaked: false,
+      is_shell_or_desktop: false,
+    }
+  }
+
+  #[test]
+  fn pure_policy_promotes_above_unfocused_normal_and_topmost_fullscreen_while_preserving_unrelated_topmost(
+  ) {
+    let mon = ScreenRect::new(0, 0, 1620, 1080);
+    let bar_rect = ScreenRect::new(0, 0, 1620, 26);
+    let tiled_rect = ScreenRect::new(0, 26, 810, 1080);
+    let unrel_rect = ScreenRect::new(100, 0, 300, 200);
+
+    // 1. Unfocused normal-band fullscreen + unrelated topmost: Bar
+    //    promotes above fullscreen, anchored below unrelated topmost.
+    let snap = DockedBarSnapshot {
+      bar_hwnd: 1,
+      bar_rect,
+      monitor_rect: mon,
+      foreground_hwnd: Some(2), // tiled window
+      windows_top_to_bottom: vec![
+        obs(10, unrel_rect, true),
+        obs(2, tiled_rect, false),
+        obs(3, mon, false), // unfocused normal fullscreen game
+        obs(1, bar_rect, false),
+      ],
+      excluded_bar_hwnds: vec![1],
+    };
+    assert_eq!(
+      compute_docked_bar_action(&snap),
+      DockedBarAction::PromoteAboveUnfocusedFullscreen {
+        anchor_candidates: vec![10],
+        target_fullscreen: 3,
+      }
+    );
+
+    // 2. Focused normal-band fullscreen: bar yields behind it.
+    let snap_focused = DockedBarSnapshot {
+      bar_hwnd: 1,
+      bar_rect,
+      monitor_rect: mon,
+      foreground_hwnd: Some(3),
+      windows_top_to_bottom: vec![
+        obs(10, unrel_rect, true),
+        obs(1, bar_rect, true),
+        obs(3, mon, false),
+        obs(2, tiled_rect, false),
+      ],
+      excluded_bar_hwnds: vec![1],
+    };
+    assert_eq!(
+      compute_docked_bar_action(&snap_focused),
+      DockedBarAction::YieldBehindFocusedFullscreen {
+        fullscreen_hwnd: 3,
+        fullscreen_is_topmost: false,
+      }
+    );
+
+    // 3. Unfocused WS_EX_TOPMOST fullscreen below unrelated topmost: Bar
+    //    promotes directly between unrelated topmost and topmost game.
+    let snap_topmost_fs = DockedBarSnapshot {
+      bar_hwnd: 1,
+      bar_rect,
+      monitor_rect: mon,
+      foreground_hwnd: Some(2),
+      windows_top_to_bottom: vec![
+        obs(10, unrel_rect, true),
+        obs(3, mon, true), // unfocused topmost fullscreen game
+        obs(2, tiled_rect, false),
+        obs(1, bar_rect, false),
+      ],
+      excluded_bar_hwnds: vec![1],
+    };
+    assert_eq!(
+      compute_docked_bar_action(&snap_topmost_fs),
+      DockedBarAction::PromoteAboveUnfocusedFullscreen {
+        anchor_candidates: vec![10],
+        target_fullscreen: 3,
+      }
+    );
+
+    // 4. Fullscreen closed/minimized -> promoted bar restores to normal.
+    let snap_no_fs = DockedBarSnapshot {
+      bar_hwnd: 1,
+      bar_rect,
+      monitor_rect: mon,
+      foreground_hwnd: Some(2),
+      windows_top_to_bottom: vec![
+        obs(10, unrel_rect, true),
+        obs(1, bar_rect, true),
+        obs(2, tiled_rect, false),
+      ],
+      excluded_bar_hwnds: vec![1],
+    };
+    assert_eq!(
+      compute_docked_bar_action(&snap_no_fs),
+      DockedBarAction::RestoreNormal
+    );
+  }
+
+  #[test]
+  fn pure_policy_ignores_desktop_shell_and_cross_monitor_fullscreen() {
+    let mon_a = ScreenRect::new(0, 0, 1620, 1080);
+    let mon_b = ScreenRect::new(1620, 0, 3540, 1080);
+    let bar_a = ScreenRect::new(0, 0, 1620, 26);
+
+    // Desktop Progman covering mon_a is focused, while game on mon_a is
+    // unfocused -> bar_a promotes above unfocused game (does not treat
+    // desktop as focused fullscreen!).
+    let mut desktop = obs(99, mon_a, false);
+    desktop.is_shell_or_desktop = true;
+    let snap_desktop_fg = DockedBarSnapshot {
+      bar_hwnd: 1,
+      bar_rect: bar_a,
+      monitor_rect: mon_a,
+      foreground_hwnd: Some(99),
+      windows_top_to_bottom: vec![
+        obs(3, mon_a, false),
+        obs(1, bar_a, false),
+        desktop,
+      ],
+      excluded_bar_hwnds: vec![1],
+    };
+    assert_eq!(
+      compute_docked_bar_action(&snap_desktop_fg),
+      DockedBarAction::PromoteAboveUnfocusedFullscreen {
+        anchor_candidates: vec![],
+        target_fullscreen: 3,
+      }
+    );
+
+    // Fullscreen game focused on monitor B does not hide bar A on monitor
+    // A; unfocused fullscreen game on monitor A still lifts bar A.
+    let snap_cross_mon = DockedBarSnapshot {
+      bar_hwnd: 1,
+      bar_rect: bar_a,
+      monitor_rect: mon_a,
+      foreground_hwnd: Some(50), // fullscreen on mon_b
+      windows_top_to_bottom: vec![
+        obs(50, mon_b, false),
+        obs(3, mon_a, false),
+        obs(1, bar_a, false),
+      ],
+      excluded_bar_hwnds: vec![1],
+    };
+    assert_eq!(
+      compute_docked_bar_action(&snap_cross_mon),
+      DockedBarAction::PromoteAboveUnfocusedFullscreen {
+        anchor_candidates: vec![],
+        target_fullscreen: 3,
+      }
+    );
+
+    // Focused fullscreen on mon_b with no fullscreen on mon_a -> bar_a
+    // NoOp.
+    let snap_other_mon_only = DockedBarSnapshot {
+      bar_hwnd: 1,
+      bar_rect: bar_a,
+      monitor_rect: mon_a,
+      foreground_hwnd: Some(50),
+      windows_top_to_bottom: vec![
+        obs(50, mon_b, false),
+        obs(1, bar_a, false),
+      ],
+      excluded_bar_hwnds: vec![1],
+    };
+    assert_eq!(
+      compute_docked_bar_action(&snap_other_mon_only),
+      DockedBarAction::NoOp
+    );
+  }
+
+  unsafe extern "system" fn test_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+  ) -> LRESULT {
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+  }
+
+  struct SyntheticHwnd {
+    hwnd: HWND,
+    class_name: Vec<u16>,
+  }
+
+  impl SyntheticHwnd {
+    fn new(
+      name: &str,
+      rect: ScreenRect,
+      topmost: bool,
+      tool: bool,
+    ) -> Self {
+      let class =
+        format!("ZebarDockedZOrderTest-{name}-{}", uuid::Uuid::new_v4());
+      let class_name: Vec<u16> =
+        class.encode_utf16().chain(Some(0)).collect();
+      let wc = WNDCLASSW {
+        lpfnWndProc: Some(test_wnd_proc),
+        lpszClassName: PCWSTR(class_name.as_ptr()),
+        ..Default::default()
+      };
+      let atom = unsafe { RegisterClassW(&wc) };
+      assert_ne!(atom, 0, "register class {name}");
+
+      let title: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+      let mut ex = WS_EX_NOACTIVATE;
+      if topmost {
+        ex |= WS_EX_TOPMOST;
+      }
+      if tool {
+        ex |= WS_EX_TOOLWINDOW;
+      }
+      let hwnd = unsafe {
+        CreateWindowExW(
+          ex,
+          PCWSTR(class_name.as_ptr()),
+          PCWSTR(title.as_ptr()),
+          WS_POPUP | WS_VISIBLE,
+          rect.left,
+          rect.top,
+          rect.width(),
+          rect.height(),
+          None,
+          None,
+          None,
+          None,
+        )
+      }
+      .expect("create synthetic window");
+      Self { hwnd, class_name }
+    }
+
+    fn raw(&self) -> isize {
+      self.hwnd.0 as isize
+    }
+  }
+
+  impl Drop for SyntheticHwnd {
+    fn drop(&mut self) {
+      unsafe {
+        let _ = DestroyWindow(self.hwnd);
+        let _ = UnregisterClassW(PCWSTR(self.class_name.as_ptr()), None);
+      }
+    }
+  }
+
+  #[test]
+  fn native_hwnd_bar_rises_above_unfocused_normal_and_topmost_fullscreen_and_yields_when_focused(
+  ) {
+    let probe = SyntheticHwnd::new(
+      "probe",
+      ScreenRect::new(0, 0, 100, 100),
+      false,
+      true,
+    );
+    let mon = monitor_rect_for_window(probe.hwnd).expect("monitor rect");
+    drop(probe);
+
+    let bar_rect =
+      ScreenRect::new(mon.left, mon.top, mon.right, mon.top + 26);
+    let tiled_rect = ScreenRect::new(
+      mon.left,
+      mon.top + 26,
+      mon.left + (mon.width() / 2),
+      mon.bottom,
+    );
+    let unrel_rect = ScreenRect::new(
+      mon.left + 80,
+      mon.top,
+      mon.left + 280,
+      mon.top + 160,
+    );
+
+    let unrel_topmost =
+      SyntheticHwnd::new("unrel-top", unrel_rect, true, true);
+    let bar = SyntheticHwnd::new("bar", bar_rect, false, true);
+    let tiled = SyntheticHwnd::new("tiled", tiled_rect, false, true);
+    let normal_fs = SyntheticHwnd::new("normal-fs", mon, false, true);
+
+    let swp_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+
+    // Repeated transitions for a normal-band borderless fullscreen game.
+    for _ in 0..3 {
+      // Simulate game focused above bar.
+      unsafe {
+        let _ =
+          SetWindowPos(normal_fs.hwnd, HWND_TOP, 0, 0, 0, 0, swp_flags);
+        let _ =
+          SetWindowPos(tiled.hwnd, normal_fs.hwnd, 0, 0, 0, 0, swp_flags);
+        let _ = SetWindowPos(bar.hwnd, tiled.hwnd, 0, 0, 0, 0, swp_flags);
+      }
+      let _ = reconcile_docked_bar_with_foreground(
+        bar.raw(),
+        Some(normal_fs.raw()),
+      );
+      assert!(
+        window_is_above(normal_fs.raw(), bar.raw()),
+        "focused normal fullscreen game must cover bar"
+      );
+      assert!(!is_window_topmost(bar.hwnd));
+
+      // Focus moves away to tiled window (game remains visible &
+      // unfocused).
+      unsafe {
+        let _ = SetWindowPos(tiled.hwnd, HWND_TOP, 0, 0, 0, 0, swp_flags);
+        let _ =
+          SetWindowPos(normal_fs.hwnd, tiled.hwnd, 0, 0, 0, 0, swp_flags);
+      }
+      let _ =
+        reconcile_docked_bar_with_foreground(bar.raw(), Some(tiled.raw()));
+      assert!(
+        window_is_above(bar.raw(), normal_fs.raw()),
+        "bar must appear above unfocused normal fullscreen game"
+      );
+      assert!(
+        is_window_topmost(unrel_topmost.hwnd),
+        "unrelated topmost window must not be demoted"
+      );
+      assert!(
+        window_is_above(unrel_topmost.raw(), bar.raw()),
+        "unrelated topmost window must stay above bar"
+      );
+    }
+
+    // Focus returns to normal fullscreen game -> game covers bar again.
+    let _ = reconcile_docked_bar_with_foreground(
+      bar.raw(),
+      Some(normal_fs.raw()),
+    );
+    assert!(window_is_above(normal_fs.raw(), bar.raw()));
+    assert!(!is_window_topmost(bar.hwnd));
+
+    // Close normal fullscreen game, test WS_EX_TOPMOST borderless
+    // fullscreen.
+    drop(normal_fs);
+    let topmost_fs = SyntheticHwnd::new("topmost-fs", mon, true, true);
+    unsafe {
+      let _ = SetWindowPos(
+        topmost_fs.hwnd,
+        unrel_topmost.hwnd,
+        0,
+        0,
+        0,
+        0,
+        swp_flags,
+      );
+    }
+
+    // Topmost game focused -> game covers bar.
+    let _ = reconcile_docked_bar_with_foreground(
+      bar.raw(),
+      Some(topmost_fs.raw()),
+    );
+    assert!(window_is_above(topmost_fs.raw(), bar.raw()));
+    assert!(!is_window_topmost(bar.hwnd));
+
+    // Focus moves away from topmost game to tiled window -> bar rises
+    // between unrelated topmost and unfocused topmost game without
+    // demoting either window.
+    let _ =
+      reconcile_docked_bar_with_foreground(bar.raw(), Some(tiled.raw()));
+    assert!(
+      window_is_above(bar.raw(), topmost_fs.raw()),
+      "bar must appear above unfocused topmost fullscreen game"
+    );
+    assert!(
+      is_window_topmost(unrel_topmost.hwnd),
+      "unrelated topmost window must remain topmost"
+    );
+    assert!(
+      window_is_above(unrel_topmost.raw(), bar.raw()),
+      "unrelated topmost window above topmost game must stay above bar"
+    );
+    assert!(
+      is_window_topmost(topmost_fs.hwnd),
+      "unfocused topmost game must not be globally demoted"
+    );
+
+    // Topmost game refocused -> game covers bar again.
+    let _ = reconcile_docked_bar_with_foreground(
+      bar.raw(),
+      Some(topmost_fs.raw()),
+    );
+    assert!(window_is_above(topmost_fs.raw(), bar.raw()));
+    assert!(!is_window_topmost(bar.hwnd));
+
+    // Topmost game closes -> bar returns to normal (non-topmost) when no
+    // fullscreen window remains on the monitor.
+    let _ =
+      reconcile_docked_bar_with_foreground(bar.raw(), Some(tiled.raw()));
+    assert!(is_window_topmost(bar.hwnd));
+    drop(topmost_fs);
+    let _ =
+      reconcile_docked_bar_with_foreground(bar.raw(), Some(tiled.raw()));
+    assert!(
+      !is_window_topmost(bar.hwnd),
+      "bar must restore non-topmost normal z-order when no fullscreen remains"
+    );
+  }
+
+  #[test]
+  fn widget_registration_predicate_respects_explicit_z_order_and_dock_flag(
+  ) {
+    assert!(should_manage_docked_bar_z_order(true, &ZOrder::Normal));
+    assert!(!should_manage_docked_bar_z_order(true, &ZOrder::TopMost));
+    assert!(!should_manage_docked_bar_z_order(true, &ZOrder::BottomMost));
+    assert!(!should_manage_docked_bar_z_order(false, &ZOrder::Normal));
+    assert!(!should_manage_docked_bar_z_order(false, &ZOrder::TopMost));
+    assert!(!should_manage_docked_bar_z_order(
+      false,
+      &ZOrder::BottomMost
+    ));
+  }
+
+  #[test]
+  fn unreconciled_normal_docked_bar_reproduces_bug_and_reconcile_recovers_without_moving_game(
+  ) {
+    let probe = SyntheticHwnd::new(
+      "probe-repro",
+      ScreenRect::new(0, 0, 100, 100),
+      false,
+      true,
+    );
+    let mon = monitor_rect_for_window(probe.hwnd).expect("monitor rect");
+    drop(probe);
+
+    let bar_rect =
+      ScreenRect::new(mon.left, mon.top, mon.right, mon.top + 26);
+    let tiled_rect = ScreenRect::new(
+      mon.left,
+      mon.top + 26,
+      mon.left + (mon.width() / 2),
+      mon.bottom,
+    );
+
+    let bar = SyntheticHwnd::new("repro-bar", bar_rect, false, true);
+    let game = SyntheticHwnd::new("repro-game", mon, false, true);
+    let tiled = SyntheticHwnd::new("repro-tiled", tiled_rect, false, true);
+    let swp_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+
+    // Reproduce Bug 1 baseline: game was focused, then user focused tiled,
+    // leaving z-order [tiled, game, bar] so unfocused game covers bar.
+    unsafe {
+      let _ = SetWindowPos(tiled.hwnd, HWND_TOP, 0, 0, 0, 0, swp_flags);
+      let _ = SetWindowPos(game.hwnd, tiled.hwnd, 0, 0, 0, 0, swp_flags);
+      let _ = SetWindowPos(bar.hwnd, game.hwnd, 0, 0, 0, 0, swp_flags);
+    }
+    assert!(
+      window_is_above(game.raw(), bar.raw()),
+      "baseline must reproduce Bug 1 (unfocused fullscreen covers docked bar)"
+    );
+
+    // Apply Zebar's reconciliation with tiled owning foreground.
+    let action =
+      reconcile_docked_bar_with_foreground(bar.raw(), Some(tiled.raw()));
+    assert!(matches!(
+      action,
+      DockedBarAction::PromoteAboveUnfocusedFullscreen { .. }
+    ));
+    assert!(
+      window_is_above(bar.raw(), game.raw()),
+      "docked bar must sit above unfocused fullscreen game after reconcile"
+    );
+    // Game must remain visible, unminimized, and at its full monitor rect.
+    assert!(unsafe { IsWindowVisible(game.hwnd) }.as_bool());
+    assert!(!unsafe { IsIconic(game.hwnd) }.as_bool());
+    assert_eq!(visible_window_rect(game.hwnd), Some(mon));
+    assert_eq!(visible_window_rect(bar.hwnd), Some(bar_rect));
+  }
+
+  #[test]
+  fn native_hwnd_same_monitor_overlap_non_fullscreen_does_not_promote_bar_but_near_fullscreen_does(
+  ) {
+    let probe = SyntheticHwnd::new(
+      "probe-overlap",
+      ScreenRect::new(0, 0, 100, 100),
+      false,
+      true,
+    );
+    let mon = monitor_rect_for_window(probe.hwnd).expect("monitor rect");
+    drop(probe);
+
+    let bar_rect =
+      ScreenRect::new(mon.left, mon.top, mon.right, mon.top + 26);
+    let work_rect =
+      ScreenRect::new(mon.left, mon.top + 26, mon.right, mon.bottom);
+    let small_overlap = ScreenRect::new(
+      mon.left + 100,
+      mon.top,
+      mon.left + 600,
+      mon.top + 400,
+    );
+    let near_fs_rect =
+      ScreenRect::new(mon.left, mon.top, mon.right, mon.bottom - 1);
+
+    let bar = SyntheticHwnd::new("bar-overlap", bar_rect, false, true);
+    let maximized_like =
+      SyntheticHwnd::new("max-work", work_rect, false, true);
+    let floating_overlap =
+      SyntheticHwnd::new("float-overlap", small_overlap, false, true);
+
+    // Maximized window in working area + smaller floating window
+    // overlapping the top strip must NOT promote a zOrder:normal
+    // docked bar to topmost.
+    let action = reconcile_docked_bar_with_foreground(
+      bar.raw(),
+      Some(maximized_like.raw()),
+    );
+    assert_eq!(action, DockedBarAction::NoOp);
+    assert!(!is_window_topmost(bar.hwnd));
+    drop(floating_overlap);
+
+    // Borderless game sized W x (H-1) overlapping the bar DOES qualify as
+    // fullscreen covering the monitor.
+    let near_fs = SyntheticHwnd::new("near-fs", near_fs_rect, false, true);
+    let swp_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    unsafe {
+      let _ = SetWindowPos(near_fs.hwnd, HWND_TOP, 0, 0, 0, 0, swp_flags);
+      let _ = SetWindowPos(bar.hwnd, near_fs.hwnd, 0, 0, 0, 0, swp_flags);
+    }
+    let action = reconcile_docked_bar_with_foreground(
+      bar.raw(),
+      Some(maximized_like.raw()),
+    );
+    assert!(matches!(
+      action,
+      DockedBarAction::PromoteAboveUnfocusedFullscreen { .. }
+    ));
+    assert!(window_is_above(bar.raw(), near_fs.raw()));
+  }
+
+  #[test]
+  fn native_hwnd_subclass_handles_abn_fullscreen_and_cleans_up_on_destroy()
+  {
+    use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
+
+    let bar = SyntheticHwnd::new(
+      "subclass-bar",
+      ScreenRect::new(0, 0, 400, 26),
+      false,
+      true,
+    );
+    let raw = bar.raw();
+    register_docked_bar(raw);
+    install_docked_bar_subclass(raw);
+
+    assert!(
+      docked_bars().lock().expect("lock").contains(&raw),
+      "bar should be registered"
+    );
+
+    // Send ABN_FULLSCREENAPP notifications directly to the subclassed
+    // HWND.
+    unsafe {
+      let _ = SendMessageW(
+        bar.hwnd,
+        APPBAR_CALLBACK_MESSAGE,
+        WPARAM(ABN_FULLSCREENAPP as usize),
+        LPARAM(1),
+      );
+      let _ = SendMessageW(
+        bar.hwnd,
+        APPBAR_CALLBACK_MESSAGE,
+        WPARAM(ABN_FULLSCREENAPP as usize),
+        LPARAM(0),
+      );
+    }
+
+    // Destroying the window triggers WM_NCDESTROY which removes the
+    // subclass and unregisters the bar.
+    drop(bar);
+    assert!(
+      !docked_bars().lock().expect("lock").contains(&raw),
+      "WM_NCDESTROY must unregister the docked bar"
+    );
+  }
+}
