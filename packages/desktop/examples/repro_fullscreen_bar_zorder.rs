@@ -1,30 +1,40 @@
-//! Synthetic borderless fullscreen / docked-bar z-order reproducer and
-//! interactive debugger for Windows.
+//! Synthetic borderless fullscreen / docked-bar z-order reproducer.
 //!
 //! Usage:
+//!   cargo run -p zebar --example repro_fullscreen_bar_zorder -- --live
 //!   cargo run -p zebar --example repro_fullscreen_bar_zorder --
-//! --self-contained   cargo run -p zebar --example
-//! repro_fullscreen_bar_zorder -- --live   cargo run -p zebar --example
-//! repro_fullscreen_bar_zorder -- --live --topmost-game --hold-seconds 15
+//!     --self-contained --mode verify-baseline-fail
+//!   cargo run -p zebar --example repro_fullscreen_bar_zorder -- --live
+//!     --mode verify-pass --hold-seconds 15
 //!
-//! Modes:
-//! - `--live` (default): discovers a running Zebar bar HWND (title prefix
-//!   `"Zebar - "`), spawns synthetic borderless fullscreen game HWNDs
-//!   (normal and `WS_EX_TOPMOST`) plus a working-area peer and an
-//!   unrelated topmost window, drives focus transitions, and verifies
-//!   native z-order + focus.
-//! - `--self-contained`: spawns its own synthetic docked bar HWND as well
-//!   so the reproducer can run without a live Zebar process (for baseline
-//!   reproduction and automated checks).
+//! Modes (`--mode`):
+//! - `verify-pass` (default for `--live`): fail closed unless fixed Bug 1
+//!   behavior holds across repeated focus cycles for both a normal-band
+//!   and a `WS_EX_TOPMOST` borderless fullscreen window.
+//! - `verify-baseline-fail`: exit 0 only when the unpatched Bug 1 failure
+//!   is witnessed (unfocused fullscreen still covers the bar). With a real
+//!   foreground window, focus must actually be the peer on that step.
+//!   `barAboveGame` unexpectedly true fails. A missing foreground also
+//!   fails, unless `--allow-no-foreground` is set.
+//!
+//! `--allow-no-foreground` skips the failure when `GetForegroundWindow`
+//! is null after `SetForegroundWindow` (non-interactive smoke). Z-order
+//! checks still run. `verify-baseline-fail` then accepts the z-order
+//! symptom as the witness. A non-null foreground that did not transition
+//! to the game and then the peer still fails.
+//!
+//! Bug 2 / Bug 3 checks can be added as further runners beside `run_bug1`
+//! without changing argument parsing or window setup.
 
 #[cfg(not(target_os = "windows"))]
 fn main() {
   eprintln!("repro_fullscreen_bar_zorder is Windows-only.");
+  std::process::exit(1);
 }
 
 #[cfg(target_os = "windows")]
 fn main() {
-  win_repro::run();
+  std::process::exit(win_repro::run());
 }
 
 #[cfg(target_os = "windows")]
@@ -57,6 +67,94 @@ mod win_repro {
       },
     },
   };
+
+  const FOCUS_SETTLE_MS: u64 = 400;
+  const BUG1_CYCLES: u32 = 2;
+
+  #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+  enum ReproMode {
+    VerifyPass,
+    VerifyBaselineFail,
+  }
+
+  impl ReproMode {
+    fn parse(raw: &str) -> Result<Self, String> {
+      match raw {
+        "verify-pass" => Ok(Self::VerifyPass),
+        "verify-baseline-fail" => Ok(Self::VerifyBaselineFail),
+        other => Err(format!(
+          "unknown --mode {other} (expected verify-pass or verify-baseline-fail)"
+        )),
+      }
+    }
+  }
+
+  struct ReproOptions {
+    self_contained: bool,
+    allow_no_foreground: bool,
+    hold_seconds: u64,
+    bar_hwnd: Option<HWND>,
+    mode: ReproMode,
+  }
+
+  impl ReproOptions {
+    fn parse(
+      args: impl IntoIterator<Item = String>,
+    ) -> Result<Self, String> {
+      let args: Vec<String> = args.into_iter().collect();
+      let mut self_contained = false;
+      let mut allow_no_foreground = false;
+      let mut hold_seconds = 0u64;
+      let mut bar_hwnd = None;
+      let mut mode = None;
+      let mut i = 0;
+      while i < args.len() {
+        match args[i].as_str() {
+          "--self-contained" => self_contained = true,
+          "--live" => {}
+          "--allow-no-foreground" => allow_no_foreground = true,
+          "--hold-seconds" => {
+            i += 1;
+            let value =
+              args.get(i).ok_or("--hold-seconds needs a value")?;
+            hold_seconds = value
+              .parse()
+              .map_err(|_| format!("invalid --hold-seconds {value}"))?;
+          }
+          "--bar-hwnd" => {
+            i += 1;
+            let value = args.get(i).ok_or("--bar-hwnd needs a value")?;
+            let raw =
+              value.trim_start_matches("0x").trim_start_matches("0X");
+            let parsed = usize::from_str_radix(raw, 16)
+              .map_err(|_| format!("invalid --bar-hwnd {value}"))?;
+            bar_hwnd = Some(HWND(parsed as *mut c_void));
+          }
+          "--mode" => {
+            i += 1;
+            let value = args.get(i).ok_or("--mode needs a value")?;
+            mode = Some(ReproMode::parse(value)?);
+          }
+          other => return Err(format!("unknown argument {other}")),
+        }
+        i += 1;
+      }
+
+      Ok(Self {
+        self_contained,
+        allow_no_foreground,
+        hold_seconds,
+        bar_hwnd,
+        // `--live` is the default invocation; `verify-pass` is its mode.
+        mode: mode.unwrap_or(ReproMode::VerifyPass),
+      })
+    }
+  }
+
+  enum Bug1Step {
+    GameFocused,
+    GameUnfocused,
+  }
 
   struct SynthWindow {
     hwnd: HWND,
@@ -219,6 +317,48 @@ mod win_repro {
     mi
   }
 
+  fn hwnd_hex(hwnd: HWND) -> String {
+    format!("0x{:X}", hwnd.0 as usize)
+  }
+
+  fn note(failures: &mut Vec<String>, message: String) {
+    eprintln!("FAIL: {message}");
+    failures.push(message);
+  }
+
+  struct StepView {
+    fg: HWND,
+    bar_above_game: bool,
+    unrel_above_game: bool,
+    unrel_above_bar: bool,
+    unrel_topmost: bool,
+    ranks_known: bool,
+  }
+
+  fn observe(bar: HWND, game: HWND, unrel: HWND) -> StepView {
+    let fg = unsafe { GetForegroundWindow() };
+    let rb = rank_of(bar);
+    let rg = rank_of(game);
+    let ru = rank_of(unrel);
+    let above = |a: Option<usize>, b: Option<usize>| match (a, b) {
+      (Some(a), Some(b)) => Some(a < b),
+      _ => None,
+    };
+    let bar_above_game = above(rb, rg);
+    let unrel_above_game = above(ru, rg);
+    let unrel_above_bar = above(ru, rb);
+    StepView {
+      fg,
+      bar_above_game: bar_above_game.unwrap_or(false),
+      unrel_above_game: unrel_above_game.unwrap_or(false),
+      unrel_above_bar: unrel_above_bar.unwrap_or(false),
+      unrel_topmost: is_topmost(unrel),
+      ranks_known: bar_above_game.is_some()
+        && unrel_above_game.is_some()
+        && unrel_above_bar.is_some(),
+    }
+  }
+
   fn report(
     step: &str,
     bar: HWND,
@@ -226,40 +366,254 @@ mod win_repro {
     peer: &SynthWindow,
     unrel: &SynthWindow,
   ) {
-    let fg = unsafe { GetForegroundWindow() };
-    let rb = rank_of(bar);
-    let rg = rank_of(game.hwnd);
-    let rp = rank_of(peer.hwnd);
-    let ru = rank_of(unrel.hwnd);
-    let bar_above_game = matches!((rb, rg), (Some(b), Some(g)) if b < g);
+    let view = observe(bar, game.hwnd, unrel.hwnd);
     println!(
-      "{step:<44} | fg=0x{:X} | bar@{rb:?}(top={}) {}@{rg:?}(top={}) {}@{rp:?}(top={}) unrel@{ru:?}(top={}) | barAboveGame={bar_above_game}",
-      fg.0 as usize,
+      "{step:<44} | fg={} | bar(top={}) {}(top={}) {}(top={}) unrel(top={}) | barAboveGame={} unrelAboveGame={}",
+      hwnd_hex(view.fg),
       u8::from(is_topmost(bar)),
       game.label,
       u8::from(is_topmost(game.hwnd)),
       peer.label,
       u8::from(is_topmost(peer.hwnd)),
-      u8::from(is_topmost(unrel.hwnd)),
+      u8::from(view.unrel_topmost),
+      u8::from(view.bar_above_game),
+      u8::from(view.unrel_above_game),
     );
   }
 
-  pub fn run() {
-    let args: Vec<String> = env::args().collect();
-    let self_contained = args.iter().any(|a| a == "--self-contained");
-    let hold_seconds: u64 = args
-      .windows(2)
-      .find(|w| w[0] == "--hold-seconds")
-      .and_then(|w| w[1].parse().ok())
-      .unwrap_or(0);
-    let explicit_bar_hwnd: Option<HWND> = args
-      .windows(2)
-      .find(|w| w[0] == "--bar-hwnd")
-      .and_then(|w| {
-        let raw = w[1].trim_start_matches("0x").trim_start_matches("0X");
-        usize::from_str_radix(raw, 16).ok()
-      })
-      .map(|v| HWND(v as *mut c_void));
+  /// Returns whether this unfocused step witnessed the baseline Bug 1
+  /// failure. A real peer foreground is required unless
+  /// `--allow-no-foreground` waived a null foreground window.
+  fn check_bug1_step(
+    options: &ReproOptions,
+    step: Bug1Step,
+    label: &str,
+    bar: HWND,
+    expected_fg: HWND,
+    game: HWND,
+    unrel: HWND,
+    failures: &mut Vec<String>,
+  ) -> bool {
+    let view = observe(bar, game, unrel);
+    if view.fg == bar {
+      note(failures, format!("{label}: bar stole focus"));
+    }
+
+    let fg_missing = view.fg.0.is_null();
+    let foreground_ok = if fg_missing {
+      if options.allow_no_foreground {
+        println!(
+          "{label}: foreground absent (--allow-no-foreground); still checking z-order"
+        );
+        true
+      } else {
+        let detail = match options.mode {
+          ReproMode::VerifyBaselineFail => "foreground missing",
+          ReproMode::VerifyPass => "GetForegroundWindow() is 0",
+        };
+        note(failures, format!("{label}: {detail}"));
+        false
+      }
+    } else if view.fg != expected_fg {
+      note(
+        failures,
+        format!(
+          "{label}: foreground is {}, expected {}",
+          hwnd_hex(view.fg),
+          hwnd_hex(expected_fg)
+        ),
+      );
+      false
+    } else {
+      true
+    };
+
+    if !view.ranks_known {
+      note(
+        failures,
+        format!(
+          "{label}: missing native z-order rank for bar, game, or unrel"
+        ),
+      );
+      return false;
+    }
+
+    if !view.unrel_topmost {
+      note(failures, format!("{label}: unrel lost WS_EX_TOPMOST"));
+    }
+    if view.unrel_above_game && !view.unrel_above_bar {
+      note(
+        failures,
+        format!("{label}: unrel is above game but fell behind bar"),
+      );
+    }
+
+    match (options.mode, step) {
+      (ReproMode::VerifyPass, Bug1Step::GameFocused) => {
+        if view.bar_above_game {
+          note(
+            failures,
+            format!("{label}: focused game does not cover bar"),
+          );
+        }
+      }
+      (ReproMode::VerifyPass, Bug1Step::GameUnfocused) => {
+        if !view.bar_above_game {
+          note(
+            failures,
+            format!("{label}: unfocused game still covers bar"),
+          );
+        }
+      }
+      (ReproMode::VerifyBaselineFail, Bug1Step::GameFocused) => {
+        if view.bar_above_game {
+          note(
+            failures,
+            format!(
+              "{label}: baseline invalid; bar is above the focused game"
+            ),
+          );
+        }
+      }
+      (ReproMode::VerifyBaselineFail, Bug1Step::GameUnfocused) => {
+        if view.bar_above_game {
+          note(
+            failures,
+            format!(
+              "{label}: barAboveGame unexpectedly true on unfocused fullscreen"
+            ),
+          );
+        } else if foreground_ok {
+          if fg_missing {
+            println!(
+              "{label}: baseline z-order witnessed without foreground (--allow-no-foreground)"
+            );
+          }
+          return true;
+        }
+      }
+    }
+    false
+  }
+
+  fn check_bar_restored(
+    label: &str,
+    bar: HWND,
+    unrel: &SynthWindow,
+    failures: &mut Vec<String>,
+  ) {
+    let bar_top = is_topmost(bar);
+    let unrel_top = is_topmost(unrel.hwnd);
+    println!(
+      "after closing {label}: bar top={} rank={:?} unrel top={}",
+      u8::from(bar_top),
+      rank_of(bar),
+      u8::from(unrel_top),
+    );
+    if bar_top {
+      note(
+        failures,
+        format!(
+          "{label}: bar did not restore non-topmost after closing game"
+        ),
+      );
+    }
+    if !unrel_top {
+      note(
+        failures,
+        format!("{label}: unrel lost WS_EX_TOPMOST after closing game"),
+      );
+    }
+  }
+
+  /// Bug 1: docked `zOrder: normal` bar vs borderless fullscreen z-order.
+  fn run_bug1(
+    options: &ReproOptions,
+    bar: HWND,
+    peer: &SynthWindow,
+    unrel: &SynthWindow,
+    mon: RECT,
+    failures: &mut Vec<String>,
+  ) {
+    let mut witnessed_baseline = false;
+
+    for (label, topmost_game) in
+      [("normal-fs", false), ("topmost-fs", true)]
+    {
+      println!("\n=== Scenario: {label} (topmost={topmost_game}) ===");
+      let ex = if topmost_game {
+        WS_EX_TOPMOST
+      } else {
+        Default::default()
+      };
+      let game =
+        SynthWindow::create(label, mon, WS_POPUP | WS_VISIBLE, ex);
+      pump_ms(120);
+
+      for cycle in 1..=BUG1_CYCLES {
+        unsafe {
+          let _ = SetForegroundWindow(game.hwnd);
+        }
+        pump_ms(FOCUS_SETTLE_MS);
+        let step = format!("cycle {cycle}a: game focused");
+        report(&step, bar, &game, peer, unrel);
+        let _ = check_bug1_step(
+          options,
+          Bug1Step::GameFocused,
+          &format!("{label} {step}"),
+          bar,
+          game.hwnd,
+          game.hwnd,
+          unrel.hwnd,
+          failures,
+        );
+
+        unsafe {
+          let _ = SetForegroundWindow(peer.hwnd);
+        }
+        pump_ms(FOCUS_SETTLE_MS);
+        let step =
+          format!("cycle {cycle}b: peer focused (game unfocused)");
+        report(&step, bar, &game, peer, unrel);
+        if check_bug1_step(
+          options,
+          Bug1Step::GameUnfocused,
+          &format!("{label} {step}"),
+          bar,
+          peer.hwnd,
+          game.hwnd,
+          unrel.hwnd,
+          failures,
+        ) {
+          witnessed_baseline = true;
+        }
+      }
+
+      if options.hold_seconds > 0 {
+        println!(
+          "Holding {label} open for {}s for visual/manual inspection...",
+          options.hold_seconds
+        );
+        pump_ms(options.hold_seconds * 1000);
+      }
+
+      drop(game);
+      pump_ms(FOCUS_SETTLE_MS);
+      check_bar_restored(label, bar, unrel, failures);
+    }
+
+    if options.mode == ReproMode::VerifyBaselineFail && !witnessed_baseline
+    {
+      note(
+        failures,
+        "baseline Bug 1 failure was not witnessed with real foreground"
+          .to_string(),
+      );
+    }
+  }
+
+  fn run_scenarios(options: &ReproOptions) -> Result<(), Vec<String>> {
+    let mut failures = Vec::new();
 
     let probe = SynthWindow::create(
       "probe",
@@ -277,7 +631,7 @@ mod win_repro {
     let work = mi.rcWork;
     drop(probe);
 
-    let synth_bar = if self_contained {
+    let synth_bar = if options.self_contained {
       let bar_h = (work.top - mon.top).max(26);
       Some(SynthWindow::create(
         "synth-bar",
@@ -294,15 +648,26 @@ mod win_repro {
       None
     };
 
-    let bar_hwnd = explicit_bar_hwnd
+    let bar_hwnd = match options
+      .bar_hwnd
       .or_else(|| synth_bar.as_ref().map(|w| w.hwnd))
       .or_else(find_live_zebar_bar)
-      .expect(
-        "No live Zebar window found (pass --self-contained or --bar-hwnd 0x...)",
-      );
+    {
+      Some(hwnd) => hwnd,
+      None => {
+        return Err(vec![
+          "No live Zebar window found (pass --self-contained or --bar-hwnd 0x...)"
+            .to_string(),
+        ]);
+      }
+    };
 
     let mut bar_rect = RECT::default();
     let _ = unsafe { GetWindowRect(bar_hwnd, &mut bar_rect) };
+    println!(
+      "mode={:?} self_contained={} allow_no_foreground={}",
+      options.mode, options.self_contained, options.allow_no_foreground
+    );
     println!(
       "Monitor: ({},{})-({},{}) work=({},{})-({},{})",
       mon.left,
@@ -315,8 +680,8 @@ mod win_repro {
       work.bottom
     );
     println!(
-      "Target bar: 0x{:X} cls='{}' title='{}' rect=({},{})-({},{}) top={} rank={:?}",
-      bar_hwnd.0 as usize,
+      "Target bar: {} cls='{}' title='{}' rect=({},{})-({},{}) top={} rank={:?}",
+      hwnd_hex(bar_hwnd),
       window_class(bar_hwnd),
       window_text(bar_hwnd),
       bar_rect.left,
@@ -351,63 +716,9 @@ mod win_repro {
       WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
     );
 
-    for (label, topmost_game) in
-      [("normal-fs", false), ("topmost-fs", true)]
-    {
-      println!("\n=== Scenario: {label} (topmost={topmost_game}) ===");
-      let ex = if topmost_game {
-        WS_EX_TOPMOST
-      } else {
-        Default::default()
-      };
-      let game =
-        SynthWindow::create(label, mon, WS_POPUP | WS_VISIBLE, ex);
-      pump_ms(120);
+    // Bug 1. Further bug runners can share `peer` / `unrel` / `failures`.
+    run_bug1(options, bar_hwnd, &peer, &unrel, mon, &mut failures);
 
-      for cycle in 1..=2 {
-        unsafe {
-          let _ = SetForegroundWindow(game.hwnd);
-        }
-        pump_ms(200);
-        report(
-          &format!("cycle {cycle}a: game focused"),
-          bar_hwnd,
-          &game,
-          &peer,
-          &unrel,
-        );
-
-        unsafe {
-          let _ = SetForegroundWindow(peer.hwnd);
-        }
-        pump_ms(200);
-        report(
-          &format!("cycle {cycle}b: peer focused (game unfocused)"),
-          bar_hwnd,
-          &game,
-          &peer,
-          &unrel,
-        );
-      }
-
-      if hold_seconds > 0 {
-        println!("Holding {label} open for {hold_seconds}s for visual/manual inspection...");
-        pump_ms(hold_seconds * 1000);
-      }
-
-      // Leave peer focused, drop game, inspect bar return to normal.
-      drop(game);
-      pump_ms(200);
-      println!(
-        "after closing {label}: bar top={} rank={:?} unrel top={}",
-        u8::from(is_topmost(bar_hwnd)),
-        rank_of(bar_hwnd),
-        u8::from(is_topmost(unrel.hwnd)),
-      );
-    }
-
-    // Ensure clean SWP_NOACTIVATE sanity on self-contained bar before
-    // exit.
     if let Some(sb) = &synth_bar {
       let _ = unsafe {
         SetWindowPos(
@@ -420,6 +731,33 @@ mod win_repro {
           SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
         )
       };
+    }
+
+    if failures.is_empty() {
+      Ok(())
+    } else {
+      Err(failures)
+    }
+  }
+
+  pub fn run() -> i32 {
+    let options = match ReproOptions::parse(env::args().skip(1)) {
+      Ok(options) => options,
+      Err(err) => {
+        eprintln!("FAIL: {err}");
+        return 1;
+      }
+    };
+
+    match run_scenarios(&options) {
+      Ok(()) => {
+        println!("PASS");
+        0
+      }
+      Err(failures) => {
+        eprintln!("{} check(s) failed", failures.len());
+        1
+      }
     }
   }
 }

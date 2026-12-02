@@ -35,9 +35,9 @@ use windows::Win32::{
       EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
       EVENT_SYSTEM_MINIMIZESTART, GWL_EXSTYLE, GW_HWNDNEXT, HWND_BOTTOM,
       HWND_NOTOPMOST, HWND_TOPMOST, MSG, OBJID_WINDOW, SMTO_ABORTIFHUNG,
-      SMTO_BLOCK, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE,
-      SWP_NOSIZE, SWP_NOZORDER, WINDOWPOS, WINEVENT_OUTOFCONTEXT, WM_APP,
-      WM_NCDESTROY, WM_NULL, WM_TIMER, WM_WINDOWPOSCHANGED, WS_EX_TOPMOST,
+      SMTO_BLOCK, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+      WINDOWPOS, WINEVENT_OUTOFCONTEXT, WM_APP, WM_NCDESTROY, WM_NULL,
+      WM_TIMER, WM_WINDOWPOSCHANGED, WS_EX_TOPMOST,
     },
   },
 };
@@ -188,7 +188,10 @@ pub fn is_fullscreen_covering_monitor(
 ///   but at least one visible fullscreen window covers this monitor, the
 ///   bar is promoted into the topmost band directly above that unfocused
 ///   fullscreen window (and below unrelated topmost windows above it)
-///   without activating or demoting any other window.
+///   without activating or demoting any other window. A bar already in
+///   that band is left alone only when every unrelated topmost window
+///   above the fullscreen window is still above the bar; if the bar
+///   overshot those windows, it is re-anchored beneath them.
 /// - When no visible fullscreen window covers this monitor, a temporarily
 ///   promoted bar returns to non-topmost (`zOrder: normal`).
 pub fn compute_docked_bar_action(
@@ -241,10 +244,6 @@ pub fn compute_docked_bar_action(
   }
 
   if let Some(&(top_fs_rank, top_fs)) = fullscreen_windows.first() {
-    if bar_window.is_topmost && bar_rank < top_fs_rank {
-      return DockedBarAction::NoOp;
-    }
-
     let fullscreen_set: HashSet<isize> =
       fullscreen_windows.iter().map(|(_, w)| w.hwnd).collect();
     let anchor_candidates: Vec<isize> = snapshot.windows_top_to_bottom
@@ -264,6 +263,21 @@ pub fn compute_docked_bar_action(
       })
       .map(|w| w.hwnd)
       .collect();
+
+    // Already above the fullscreen window in the topmost band. Skip
+    // only when that did not bury an unrelated topmost window that
+    // belongs above the bar. A partial promote (HWND_TOPMOST without
+    // the follow-up insert-after) lands here; returning NoOp would
+    // make the settle pass keep the unrelated window behind the bar.
+    if bar_window.is_topmost && bar_rank < top_fs_rank {
+      let unrelated_below_bar = snapshot.windows_top_to_bottom
+        [bar_rank + 1..top_fs_rank]
+        .iter()
+        .any(|w| anchor_candidates.contains(&w.hwnd));
+      if !unrelated_below_bar {
+        return DockedBarAction::NoOp;
+      }
+    }
 
     return DockedBarAction::PromoteAboveUnfocusedFullscreen {
       anchor_candidates,
@@ -834,13 +848,34 @@ pub fn apply_docked_bar_action(bar_hwnd: isize, action: &DockedBarAction) {
   }
 
   let _guard = ApplyingGuard::new(bar_hwnd);
-  let mut flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+  // Band changes are two ordered SetWindowPos calls (enter/leave the
+  // topmost band, then insert-after). SWP_ASYNCWINDOWPOS returns before
+  // the owner thread applies either call, so a cross-thread caller cannot
+  // tell whether the bar actually changed bands. The second posted call
+  // can also be applied while the window is still in the old band, and
+  // the settle pass then sees a terminal NoOp (bar already above the
+  // fullscreen window) that never repairs an unrelated topmost window
+  // left behind the bar. Inserting a topmost bar after a non-topmost
+  // fullscreen window also does not clear WS_EX_TOPMOST; that yield path
+  // must observe the result and follow up with HWND_NOTOPMOST.
+  //
+  // Synchronous SetWindowPos applies each step before the next one runs,
+  // on the watcher thread as well as the owner thread. The applying flag
+  // is set before the call and cleared after it returns, which covers
+  // WM_WINDOWPOSCHANGED delivered inline to the owner. A hung owner is
+  // skipped so the watcher cannot block; the settle timer retries.
   let bar_tid = unsafe { GetWindowThreadProcessId(bar, None) };
   let is_cross_thread =
     bar_tid != 0 && bar_tid != unsafe { GetCurrentThreadId() };
-  if is_cross_thread {
-    flags |= SWP_ASYNCWINDOWPOS;
+  if is_cross_thread && !hwnd_is_responsive(bar) {
+    debug!(
+      "Skipping docked bar {:?} z-order apply; owner thread is not responding",
+      bar_hwnd
+    );
+    return;
   }
+
+  let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
 
   match action {
     DockedBarAction::NoOp => {}
@@ -855,10 +890,9 @@ pub fn apply_docked_bar_action(bar_hwnd: isize, action: &DockedBarAction) {
         let fs = HWND(*fullscreen_hwnd as *mut c_void);
         let placed =
           unsafe { SetWindowPos(bar, fs, 0, 0, 0, 0, flags) }.is_ok();
-        if !is_cross_thread
-          && (!placed
-            || is_window_topmost(bar)
-            || !window_is_above(*fullscreen_hwnd, bar_hwnd))
+        if !placed
+          || is_window_topmost(bar)
+          || !window_is_above(*fullscreen_hwnd, bar_hwnd)
         {
           let _ = unsafe {
             SetWindowPos(bar, HWND_NOTOPMOST, 0, 0, 0, 0, flags)
@@ -889,10 +923,9 @@ pub fn apply_docked_bar_action(bar_hwnd: isize, action: &DockedBarAction) {
           unsafe { SetWindowPos(bar, anchor_hwnd, 0, 0, 0, 0, flags) }
             .is_ok();
         if placed
-          && (is_cross_thread
-            || (is_window_topmost(bar)
-              && window_is_above(bar_hwnd, *target_fullscreen)
-              && window_is_above(anchor, bar_hwnd)))
+          && is_window_topmost(bar)
+          && window_is_above(bar_hwnd, *target_fullscreen)
+          && window_is_above(anchor, bar_hwnd)
         {
           anchored = true;
           break;
@@ -900,7 +933,6 @@ pub fn apply_docked_bar_action(bar_hwnd: isize, action: &DockedBarAction) {
       }
 
       if !anchored
-        && !is_cross_thread
         && (!is_window_topmost(bar)
           || !window_is_above(bar_hwnd, *target_fullscreen))
       {
@@ -917,12 +949,14 @@ pub fn apply_docked_bar_action(bar_hwnd: isize, action: &DockedBarAction) {
 
 #[cfg(test)]
 mod tests {
+  use std::time::{Duration, Instant};
+
   use windows::{
     core::PCWSTR,
     Win32::UI::WindowsAndMessaging::{
-      CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW,
-      UnregisterClassW, HWND_TOP, WNDCLASSW, WS_EX_NOACTIVATE,
-      WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+      CreateWindowExW, DefWindowProcW, DestroyWindow, PeekMessageW,
+      RegisterClassW, UnregisterClassW, HWND_TOP, PM_REMOVE, WNDCLASSW,
+      WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
     },
   };
 
@@ -1036,6 +1070,99 @@ mod tests {
     assert_eq!(
       compute_docked_bar_action(&snap_no_fs),
       DockedBarAction::RestoreNormal
+    );
+  }
+
+  #[test]
+  fn pure_policy_reanchors_when_promoted_bar_overshoots_unrelated_topmost()
+  {
+    let mon = ScreenRect::new(0, 0, 1620, 1080);
+    let bar_rect = ScreenRect::new(0, 0, 1620, 26);
+    let tiled_rect = ScreenRect::new(0, 26, 810, 1080);
+    let unrel_rect = ScreenRect::new(100, 0, 300, 200);
+
+    // Partial promote: bar was moved to HWND_TOPMOST and the insert-after
+    // the unrelated topmost window never landed. The bar is above the
+    // unfocused fullscreen window, but it also covers `unrel`.
+    let overshot = DockedBarSnapshot {
+      bar_hwnd: 1,
+      bar_rect,
+      monitor_rect: mon,
+      foreground_hwnd: Some(2),
+      windows_top_to_bottom: vec![
+        obs(1, bar_rect, true),
+        obs(10, unrel_rect, true),
+        obs(3, mon, false),
+        obs(2, tiled_rect, false),
+      ],
+      excluded_bar_hwnds: vec![1],
+    };
+    assert_eq!(
+      compute_docked_bar_action(&overshot),
+      DockedBarAction::PromoteAboveUnfocusedFullscreen {
+        anchor_candidates: vec![10],
+        target_fullscreen: 3,
+      }
+    );
+
+    // Already seated between the unrelated topmost window and the
+    // unfocused fullscreen window: nothing to do, including on the
+    // settle pass.
+    let seated = DockedBarSnapshot {
+      bar_hwnd: 1,
+      bar_rect,
+      monitor_rect: mon,
+      foreground_hwnd: Some(2),
+      windows_top_to_bottom: vec![
+        obs(10, unrel_rect, true),
+        obs(1, bar_rect, true),
+        obs(3, mon, false),
+        obs(2, tiled_rect, false),
+      ],
+      excluded_bar_hwnds: vec![1],
+    };
+    assert_eq!(compute_docked_bar_action(&seated), DockedBarAction::NoOp);
+
+    // Topmost above the fullscreen window with no unrelated topmost
+    // window above that fullscreen window.
+    let no_anchor = DockedBarSnapshot {
+      bar_hwnd: 1,
+      bar_rect,
+      monitor_rect: mon,
+      foreground_hwnd: Some(2),
+      windows_top_to_bottom: vec![
+        obs(1, bar_rect, true),
+        obs(3, mon, false),
+        obs(2, tiled_rect, false),
+      ],
+      excluded_bar_hwnds: vec![1],
+    };
+    assert_eq!(
+      compute_docked_bar_action(&no_anchor),
+      DockedBarAction::NoOp
+    );
+
+    // Non-topmost bar that happens to sit above the fullscreen window
+    // still has to enter the topmost band.
+    let normal_above = DockedBarSnapshot {
+      bar_hwnd: 1,
+      bar_rect,
+      monitor_rect: mon,
+      foreground_hwnd: Some(2),
+      windows_top_to_bottom: vec![
+        obs(10, unrel_rect, true),
+        obs(1, bar_rect, false),
+        obs(3, mon, false),
+        obs(2, tiled_rect, false),
+      ],
+      excluded_bar_hwnds: vec![1],
+    };
+    assert_eq!(
+      compute_docked_bar_action(&normal_above),
+      DockedBarAction::PromoteAboveUnfocusedFullscreen {
+        anchor_candidates: vec![10],
+        target_fullscreen: 3,
+      }
     );
   }
 
@@ -1515,5 +1642,274 @@ mod tests {
       !docked_bars().lock().expect("lock").contains(&raw),
       "WM_NCDESTROY must unregister the docked bar"
     );
+  }
+
+  fn pump_until(deadline: Instant, done: &mpsc::Receiver<()>) -> bool {
+    while Instant::now() < deadline {
+      let mut msg = MSG::default();
+      unsafe {
+        while PeekMessageW(
+          &mut msg,
+          HWND(std::ptr::null_mut()),
+          0,
+          0,
+          PM_REMOVE,
+        )
+        .as_bool()
+        {
+          let _ = TranslateMessage(&msg);
+          DispatchMessageW(&msg);
+        }
+      }
+      if done.try_recv().is_ok() {
+        return true;
+      }
+      thread::sleep(Duration::from_millis(5));
+    }
+    false
+  }
+
+  fn pump_ms(ms: u64) {
+    let deadline = Instant::now() + Duration::from_millis(ms);
+    while Instant::now() < deadline {
+      let mut msg = MSG::default();
+      unsafe {
+        while PeekMessageW(
+          &mut msg,
+          HWND(std::ptr::null_mut()),
+          0,
+          0,
+          PM_REMOVE,
+        )
+        .as_bool()
+        {
+          let _ = TranslateMessage(&msg);
+          DispatchMessageW(&msg);
+        }
+      }
+      thread::sleep(Duration::from_millis(5));
+    }
+  }
+
+  /// Applies `action` from a thread that does not own `bar`, while this
+  /// thread pumps the owner's queue so synchronous `SetWindowPos` can
+  /// complete.
+  fn apply_from_other_thread(bar: isize, action: DockedBarAction) {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+      apply_docked_bar_action(bar, &action);
+      let _ = tx.send(());
+    });
+    assert!(
+      pump_until(Instant::now() + Duration::from_secs(2), &rx),
+      "cross-thread apply did not finish"
+    );
+    pump_ms(50);
+  }
+
+  fn place_after(hwnd: HWND, insert_after: HWND) {
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    let _ = unsafe { SetWindowPos(hwnd, insert_after, 0, 0, 0, 0, flags) };
+  }
+
+  #[test]
+  fn reconcile_repairs_topmost_bar_that_covers_unrelated_topmost() {
+    let probe = SyntheticHwnd::new(
+      "probe-overshoot",
+      ScreenRect::new(0, 0, 100, 100),
+      false,
+      true,
+    );
+    let mon = monitor_rect_for_window(probe.hwnd).expect("monitor rect");
+    drop(probe);
+
+    let bar_rect =
+      ScreenRect::new(mon.left, mon.top, mon.right, mon.top + 26);
+    let tiled_rect = ScreenRect::new(
+      mon.left,
+      mon.top + 26,
+      mon.left + (mon.width() / 2),
+      mon.bottom,
+    );
+    let unrel_rect = ScreenRect::new(
+      mon.left + 80,
+      mon.top,
+      mon.left + 280,
+      mon.top + 160,
+    );
+
+    let unrel = SyntheticHwnd::new("unrel-over", unrel_rect, true, true);
+    let bar = SyntheticHwnd::new("bar-over", bar_rect, false, true);
+    let tiled = SyntheticHwnd::new("tiled-over", tiled_rect, false, true);
+    let game = SyntheticHwnd::new("game-over", mon, false, true);
+
+    // HWND_TOPMOST alone, which is what a cross-thread promote used to
+    // leave behind when the insert-after was dropped or unverified.
+    // Seat `unrel` directly under that topmost bar so the overshoot is
+    // unambiguous even if other topmost windows exist.
+    let swp_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    unsafe {
+      let _ = SetWindowPos(bar.hwnd, HWND_TOPMOST, 0, 0, 0, 0, swp_flags);
+      let _ = SetWindowPos(unrel.hwnd, bar.hwnd, 0, 0, 0, 0, swp_flags);
+    }
+    assert!(
+      is_window_topmost(unrel.hwnd),
+      "setup must keep the unrelated window topmost"
+    );
+    assert!(
+      window_is_above(bar.raw(), unrel.raw()),
+      "setup must place the bar above the unrelated topmost window"
+    );
+
+    let action =
+      reconcile_docked_bar_with_foreground(bar.raw(), Some(tiled.raw()));
+    assert!(
+      matches!(
+        action,
+        DockedBarAction::PromoteAboveUnfocusedFullscreen { .. }
+      ),
+      "settle/reconcile must re-anchor an overshot bar, got {action:?}"
+    );
+    assert!(
+      window_is_above(unrel.raw(), bar.raw()),
+      "unrelated topmost window must be restored above the bar"
+    );
+    assert!(
+      window_is_above(bar.raw(), game.raw()),
+      "bar must stay above the unfocused fullscreen window"
+    );
+    assert!(is_window_topmost(unrel.hwnd));
+    assert!(is_window_topmost(bar.hwnd));
+    assert!(!is_window_topmost(game.hwnd));
+  }
+
+  #[test]
+  fn cross_thread_apply_promotes_below_unrelated_topmost_and_yields_behind_focused_game(
+  ) {
+    let probe = SyntheticHwnd::new(
+      "probe-xthread",
+      ScreenRect::new(0, 0, 100, 100),
+      false,
+      true,
+    );
+    let mon = monitor_rect_for_window(probe.hwnd).expect("monitor rect");
+    drop(probe);
+
+    let bar_rect =
+      ScreenRect::new(mon.left, mon.top, mon.right, mon.top + 26);
+    let unrel_rect = ScreenRect::new(
+      mon.left + 80,
+      mon.top,
+      mon.left + 280,
+      mon.top + 160,
+    );
+
+    let unrel = SyntheticHwnd::new("unrel-x", unrel_rect, true, true);
+    let bar = SyntheticHwnd::new("bar-x", bar_rect, false, true);
+    let game = SyntheticHwnd::new("game-x", mon, false, true);
+    install_docked_bar_subclass(bar.raw());
+
+    // Repeated focus transitions, applied from a thread that does not
+    // own the bar (the production watcher path).
+    for _ in 0..2 {
+      let _ = unsafe {
+        SetWindowPos(
+          bar.hwnd,
+          HWND_NOTOPMOST,
+          0,
+          0,
+          0,
+          0,
+          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )
+      };
+      place_after(game.hwnd, HWND_TOP);
+      place_after(bar.hwnd, game.hwnd);
+      assert!(
+        !is_window_topmost(bar.hwnd),
+        "setup bar must be non-topmost"
+      );
+      assert!(
+        window_is_above(game.raw(), bar.raw()),
+        "setup fullscreen window must cover the bar"
+      );
+
+      apply_from_other_thread(
+        bar.raw(),
+        DockedBarAction::PromoteAboveUnfocusedFullscreen {
+          anchor_candidates: vec![unrel.raw()],
+          target_fullscreen: game.raw(),
+        },
+      );
+      assert!(
+        is_window_topmost(bar.hwnd),
+        "cross-thread promote must put the bar in the topmost band"
+      );
+      assert!(
+        window_is_above(bar.raw(), game.raw()),
+        "cross-thread promote must place the bar above the fullscreen window"
+      );
+      assert!(
+        window_is_above(unrel.raw(), bar.raw()),
+        "cross-thread promote must keep the unrelated topmost window above the bar"
+      );
+      assert!(is_window_topmost(unrel.hwnd));
+      assert!(!is_window_topmost(game.hwnd));
+
+      // Bar is topmost. Yielding behind a normal-band fullscreen window
+      // has to clear WS_EX_TOPMOST; insert-after alone does not.
+      apply_from_other_thread(
+        bar.raw(),
+        DockedBarAction::YieldBehindFocusedFullscreen {
+          fullscreen_hwnd: game.raw(),
+          fullscreen_is_topmost: false,
+        },
+      );
+      assert!(
+        !is_window_topmost(bar.hwnd),
+        "cross-thread yield must clear WS_EX_TOPMOST"
+      );
+      assert!(
+        window_is_above(game.raw(), bar.raw()),
+        "cross-thread yield must place the focused fullscreen window above the bar"
+      );
+      assert!(
+        is_window_topmost(unrel.hwnd),
+        "cross-thread yield must not demote the unrelated topmost window"
+      );
+    }
+
+    // WS_EX_TOPMOST fullscreen window: promote between unrel and the
+    // game, then yield with HWND_NOTOPMOST.
+    drop(game);
+    let top_game = SyntheticHwnd::new("game-x-top", mon, true, true);
+    place_after(top_game.hwnd, unrel.hwnd);
+    assert!(window_is_above(unrel.raw(), top_game.raw()));
+    assert!(!is_window_topmost(bar.hwnd));
+
+    apply_from_other_thread(
+      bar.raw(),
+      DockedBarAction::PromoteAboveUnfocusedFullscreen {
+        anchor_candidates: vec![unrel.raw()],
+        target_fullscreen: top_game.raw(),
+      },
+    );
+    assert!(is_window_topmost(bar.hwnd));
+    assert!(window_is_above(bar.raw(), top_game.raw()));
+    assert!(window_is_above(unrel.raw(), bar.raw()));
+    assert!(is_window_topmost(top_game.hwnd));
+    assert!(is_window_topmost(unrel.hwnd));
+
+    apply_from_other_thread(
+      bar.raw(),
+      DockedBarAction::YieldBehindFocusedFullscreen {
+        fullscreen_hwnd: top_game.raw(),
+        fullscreen_is_topmost: true,
+      },
+    );
+    assert!(!is_window_topmost(bar.hwnd));
+    assert!(window_is_above(top_game.raw(), bar.raw()));
+    assert!(is_window_topmost(unrel.hwnd));
+    assert!(is_window_topmost(top_game.hwnd));
   }
 }
