@@ -1,5 +1,5 @@
 use std::{
-  collections::HashSet,
+  collections::{HashMap, HashSet},
   ffi::c_void,
   mem::size_of,
   sync::{mpsc, Mutex, OnceLock},
@@ -26,14 +26,15 @@ use windows::Win32::{
       ABN_FULLSCREENAPP,
     },
     WindowsAndMessaging::{
-      DispatchMessageW, GetClassNameW, GetForegroundWindow, GetMessageW,
-      GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
-      GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
-      KillTimer, PostThreadMessageW, SendMessageTimeoutW, SetTimer,
-      SetWindowPos, TranslateMessage, CHILDID_SELF, EVENT_OBJECT_DESTROY,
-      EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW,
+      DispatchMessageW, GetAncestor, GetClassNameW, GetForegroundWindow,
+      GetMessageW, GetTopWindow, GetWindow, GetWindowLongPtrW,
+      GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
+      IsWindowVisible, KillTimer, PostThreadMessageW, SendMessageTimeoutW,
+      SetTimer, SetWindowPos, TranslateMessage, CHILDID_SELF,
+      EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
+      EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW,
       EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
-      EVENT_SYSTEM_MINIMIZESTART, GWL_EXSTYLE, GW_HWNDNEXT, HWND_BOTTOM,
+      EVENT_SYSTEM_MINIMIZESTART, GA_ROOT, GWL_EXSTYLE, GW_HWNDNEXT,
       HWND_NOTOPMOST, HWND_TOPMOST, MSG, OBJID_WINDOW, SMTO_ABORTIFHUNG,
       SMTO_BLOCK, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
       WINDOWPOS, WINEVENT_OUTOFCONTEXT, WM_APP, WM_NCDESTROY, WM_NULL,
@@ -62,6 +63,28 @@ fn docked_bars() -> &'static Mutex<HashSet<isize>> {
 
 fn applying_bars() -> &'static Mutex<HashSet<isize>> {
   APPLYING_BARS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Predecessor in the normal band captured the first time a docked bar
+/// leaves that band, plus whether a later no-fullscreen pass still owes
+/// that bar a one-shot restore. A topmost fullscreen yield clears
+/// `WS_EX_TOPMOST` without passing through
+/// [`DockedBarAction::RestoreNormal`], so the flag — not the current
+/// topmost bit — decides when to seat the bar back under the saved
+/// predecessor.
+#[derive(Clone, Copy, Debug, Default)]
+struct NormalBandRestore {
+  predecessor: Option<isize>,
+  pending: bool,
+}
+
+static NORMAL_BAND_RESTORE: OnceLock<
+  Mutex<HashMap<isize, NormalBandRestore>>,
+> = OnceLock::new();
+
+fn normal_band_restore_map(
+) -> &'static Mutex<HashMap<isize, NormalBandRestore>> {
+  NORMAL_BAND_RESTORE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -350,6 +373,7 @@ pub fn unregister_docked_bar(window_handle: isize) {
       .unwrap_or_else(|poison| poison.into_inner());
     bars.remove(&window_handle);
   }
+  forget_normal_band_restore(window_handle);
 
   let hwnd = HWND(window_handle as *mut c_void);
   if unsafe { IsWindow(hwnd) }.as_bool() {
@@ -412,11 +436,15 @@ fn reconcile_docked_bar_excluding(
     return DockedBarAction::NoOp;
   };
 
-  let action = compute_docked_bar_action(&snapshot);
+  let action = with_normal_band_restore(
+    bar_hwnd,
+    &snapshot,
+    compute_docked_bar_action(&snapshot),
+  );
   if action != DockedBarAction::NoOp {
     debug!(
       "Docked bar {:?} z-order action={:?} (fg={:?})",
-      bar_hwnd, action, foreground_hwnd
+      bar_hwnd, action, snapshot.foreground_hwnd
     );
     apply_docked_bar_action(bar_hwnd, &action);
   }
@@ -486,6 +514,20 @@ impl SettleBurst {
 #[cfg(test)]
 static TEST_FOREGROUND: Mutex<Option<Option<isize>>> = Mutex::new(None);
 
+/// Held by the watcher for a whole reconcile, and by native tests for
+/// their whole body (except the test that pumps the watcher). Stops a
+/// reconcile that already copied a bar HWND from `SetWindowPos`-ing a
+/// window that reused that HWND after the bar was destroyed.
+#[cfg(test)]
+static WATCHER_APPLY_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+fn lock_watcher_apply() -> std::sync::MutexGuard<'static, ()> {
+  WATCHER_APPLY_LOCK
+    .lock()
+    .unwrap_or_else(|poison| poison.into_inner())
+}
+
 #[cfg(test)]
 static TEST_BURST_REMAINING: std::sync::atomic::AtomicU32 =
   std::sync::atomic::AtomicU32::new(0);
@@ -550,6 +592,9 @@ fn snapshot_fullscreen_hwnds(snapshot: &DockedBarSnapshot) -> Vec<isize> {
 fn reconcile_registered_bars(
   seen_fullscreen: &mut HashSet<isize>,
 ) -> (bool, bool) {
+  #[cfg(test)]
+  let _watcher_apply = lock_watcher_apply();
+
   let bars: Vec<isize> = {
     let mut guard = docked_bars()
       .lock()
@@ -591,9 +636,28 @@ fn reconcile_registered_bars(
   (unresolved, new_fullscreen)
 }
 
+/// `GetForegroundWindow` can return a child (swap-chain / WebView
+/// content). Fullscreen windows are enumerated as top-level HWNDs, so
+/// compare against the root. `GetAncestor` does not send a message; a null
+/// result keeps `hwnd`.
+fn root_foreground_hwnd(raw: isize) -> isize {
+  let hwnd = HWND(raw as *mut c_void);
+  if hwnd.0.is_null() {
+    return raw;
+  }
+  let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+  if root.0.is_null() {
+    raw
+  } else {
+    root.0 as isize
+  }
+}
+
 fn live_foreground_hwnd() -> Option<isize> {
   #[cfg(test)]
   {
+    // Tests inject an already-resolved HWND. Do not replace that override
+    // with `GetForegroundWindow` + `GA_ROOT`.
     if let Ok(slot) = TEST_FOREGROUND.lock() {
       if let Some(forced) = *slot {
         return forced;
@@ -605,7 +669,7 @@ fn live_foreground_hwnd() -> Option<isize> {
   if hwnd.0.is_null() {
     None
   } else {
-    Some(hwnd.0 as isize)
+    Some(root_foreground_hwnd(hwnd.0 as isize))
   }
 }
 
@@ -816,6 +880,7 @@ unsafe extern "system" fn docked_bar_subclass_proc(
     if let Ok(mut bars) = docked_bars().lock() {
       bars.remove(&raw_hwnd);
     }
+    forget_normal_band_restore(raw_hwnd);
     let _ = RemoveWindowSubclass(
       hwnd,
       Some(docked_bar_subclass_proc),
@@ -970,7 +1035,12 @@ fn snapshot_for_bar(
     bar_hwnd,
     bar_rect,
     monitor_rect,
-    foreground_hwnd,
+    // Child foreground HWNDs (owned content, swap chains) are not in the
+    // top-level list. Resolve them before policy comparison. Real
+    // `GetForegroundWindow` results are also rooted in
+    // `live_foreground_hwnd`; doing it here covers direct reconcile
+    // callers. Top-level HWNDs are unchanged.
+    foreground_hwnd: foreground_hwnd.map(root_foreground_hwnd),
     windows_top_to_bottom,
     excluded_bar_hwnds: excluded_bars.to_vec(),
   })
@@ -1044,6 +1114,220 @@ fn hwnd_is_responsive(hwnd: HWND) -> bool {
   }
 }
 
+#[cfg(test)]
+fn test_zorder_log() -> &'static Mutex<Vec<(isize, isize)>> {
+  static LOG: Mutex<Vec<(isize, isize)>> = Mutex::new(Vec::new());
+  &LOG
+}
+
+fn place_bar_z_order(
+  bar: HWND,
+  insert_after: HWND,
+) -> windows::core::Result<()> {
+  #[cfg(test)]
+  {
+    let mut log = test_zorder_log()
+      .lock()
+      .unwrap_or_else(|poison| poison.into_inner());
+    log.push((bar.0 as isize, insert_after.0 as isize));
+  }
+  let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+  unsafe { SetWindowPos(bar, insert_after, 0, 0, 0, 0, flags) }
+}
+
+fn forget_normal_band_restore(bar_hwnd: isize) {
+  let Some(states) = NORMAL_BAND_RESTORE.get() else {
+    return;
+  };
+  let mut states =
+    states.lock().unwrap_or_else(|poison| poison.into_inner());
+  states.remove(&bar_hwnd);
+}
+
+fn normal_band_restore_pending(bar_hwnd: isize) -> bool {
+  normal_band_restore_map()
+    .lock()
+    .unwrap_or_else(|poison| poison.into_inner())
+    .get(&bar_hwnd)
+    .is_some_and(|state| state.pending)
+}
+
+fn take_normal_band_restore(bar_hwnd: isize) -> NormalBandRestore {
+  normal_band_restore_map()
+    .lock()
+    .unwrap_or_else(|poison| poison.into_inner())
+    .remove(&bar_hwnd)
+    .unwrap_or_default()
+}
+
+fn registered_bar_hwnds() -> Vec<isize> {
+  docked_bars()
+    .lock()
+    .unwrap_or_else(|poison| poison.into_inner())
+    .iter()
+    .copied()
+    .collect()
+}
+
+/// Nearest visible non-topmost, non-fullscreen, non-docked window above
+/// `bar_hwnd` in z-order. Captured only on the first promotion out of the
+/// normal band so a later re-promote does not overwrite it with whatever
+/// `HWND_NOTOPMOST` parked above the bar.
+fn find_normal_band_predecessor(bar_hwnd: isize) -> Option<isize> {
+  let excluded = registered_bar_hwnds();
+  let snapshot = snapshot_for_bar(bar_hwnd, None, &excluded)?;
+  let bar_rank = snapshot
+    .windows_top_to_bottom
+    .iter()
+    .position(|window| window.hwnd == bar_hwnd)?;
+  let fullscreen: HashSet<isize> = snapshot
+    .windows_top_to_bottom
+    .iter()
+    .filter(|window| {
+      window.hwnd != bar_hwnd
+        && !snapshot.excluded_bar_hwnds.contains(&window.hwnd)
+        && is_fullscreen_covering_monitor(
+          window,
+          &snapshot.monitor_rect,
+          &snapshot.bar_rect,
+        )
+    })
+    .map(|window| window.hwnd)
+    .collect();
+
+  snapshot.windows_top_to_bottom[..bar_rank]
+    .iter()
+    .rev()
+    .find(|window| {
+      window.hwnd != bar_hwnd
+        && !window.is_topmost
+        && window.is_visible
+        && !window.is_minimized
+        && !window.is_cloaked
+        && !window.is_shell_or_desktop
+        && !excluded.contains(&window.hwnd)
+        && !fullscreen.contains(&window.hwnd)
+    })
+    .map(|window| window.hwnd)
+}
+
+fn remember_normal_band_predecessor(bar_hwnd: isize) {
+  {
+    let states = normal_band_restore_map()
+      .lock()
+      .unwrap_or_else(|poison| poison.into_inner());
+    if states.get(&bar_hwnd).is_some_and(|state| state.pending) {
+      return;
+    }
+  }
+
+  let predecessor = find_normal_band_predecessor(bar_hwnd);
+  let mut states = normal_band_restore_map()
+    .lock()
+    .unwrap_or_else(|poison| poison.into_inner());
+  let entry = states.entry(bar_hwnd).or_default();
+  if entry.pending {
+    return;
+  }
+  entry.predecessor = predecessor;
+  entry.pending = true;
+}
+
+fn predecessor_still_valid(bar_hwnd: isize, pred: isize) -> bool {
+  let hwnd = HWND(pred as *mut c_void);
+  if !unsafe { IsWindow(hwnd) }.as_bool()
+    || !unsafe { IsWindowVisible(hwnd) }.as_bool()
+    || unsafe { IsIconic(hwnd) }.as_bool()
+    || is_window_topmost(hwnd)
+    || is_window_cloaked(hwnd)
+  {
+    return false;
+  }
+
+  let excluded = registered_bar_hwnds();
+  if pred == bar_hwnd || excluded.contains(&pred) {
+    return false;
+  }
+
+  let Some(snapshot) = snapshot_for_bar(bar_hwnd, None, &excluded) else {
+    return false;
+  };
+  let Some(window) = snapshot
+    .windows_top_to_bottom
+    .iter()
+    .find(|window| window.hwnd == pred)
+  else {
+    return false;
+  };
+  !window.is_shell_or_desktop
+    && !is_fullscreen_covering_monitor(
+      window,
+      &snapshot.monitor_rect,
+      &snapshot.bar_rect,
+    )
+}
+
+/// `compute_docked_bar_action` only emits
+/// [`DockedBarAction::RestoreNormal`] while the bar is still topmost.
+/// After a topmost-fullscreen yield the bar is already non-topmost and
+/// would stay at the top of the normal band. If this bar was promoted and
+/// no fullscreen window remains, restore once anyway.
+fn with_normal_band_restore(
+  bar_hwnd: isize,
+  snapshot: &DockedBarSnapshot,
+  action: DockedBarAction,
+) -> DockedBarAction {
+  if action != DockedBarAction::NoOp
+    || !normal_band_restore_pending(bar_hwnd)
+  {
+    return action;
+  }
+
+  let Some(bar) = snapshot
+    .windows_top_to_bottom
+    .iter()
+    .find(|window| window.hwnd == bar_hwnd)
+  else {
+    return action;
+  };
+  if !bar.is_visible || bar.is_cloaked {
+    return action;
+  }
+
+  let fullscreen_remains =
+    snapshot.windows_top_to_bottom.iter().any(|window| {
+      window.hwnd != bar_hwnd
+        && !snapshot.excluded_bar_hwnds.contains(&window.hwnd)
+        && is_fullscreen_covering_monitor(
+          window,
+          &snapshot.monitor_rect,
+          &snapshot.bar_rect,
+        )
+    });
+  if fullscreen_remains {
+    action
+  } else {
+    DockedBarAction::RestoreNormal
+  }
+}
+
+fn anchor_still_topmost(anchors: &[isize]) -> bool {
+  anchors
+    .iter()
+    .any(|&anchor| is_window_topmost(HWND(anchor as *mut c_void)))
+}
+
+fn bar_is_seated_under_anchor(
+  bar: HWND,
+  bar_hwnd: isize,
+  anchor: isize,
+  target_fullscreen: isize,
+) -> bool {
+  is_window_topmost(bar)
+    && window_is_above(bar_hwnd, target_fullscreen)
+    && window_is_above(anchor, bar_hwnd)
+}
+
 pub fn apply_docked_bar_action(bar_hwnd: isize, action: &DockedBarAction) {
   let bar = HWND(bar_hwnd as *mut c_void);
   if !unsafe { IsWindow(bar) }.as_bool() {
@@ -1051,22 +1335,23 @@ pub fn apply_docked_bar_action(bar_hwnd: isize, action: &DockedBarAction) {
   }
 
   let _guard = ApplyingGuard::new(bar_hwnd);
-  // Band changes are two ordered SetWindowPos calls (enter/leave the
-  // topmost band, then insert-after). SWP_ASYNCWINDOWPOS returns before
-  // the owner thread applies either call, so a cross-thread caller cannot
-  // tell whether the bar actually changed bands. The second posted call
-  // can also be applied while the window is still in the old band, and
-  // the settle pass then sees a terminal NoOp (bar already above the
-  // fullscreen window) that never repairs an unrelated topmost window
-  // left behind the bar. Inserting a topmost bar after a non-topmost
-  // fullscreen window also does not clear WS_EX_TOPMOST; that yield path
-  // must observe the result and follow up with HWND_NOTOPMOST.
-  //
   // Synchronous SetWindowPos applies each step before the next one runs,
-  // on the watcher thread as well as the owner thread. The applying flag
-  // is set before the call and cleared after it returns, which covers
-  // WM_WINDOWPOSCHANGED delivered inline to the owner. A hung owner is
-  // skipped so the watcher cannot block; the settle timer retries.
+  // on the watcher thread as well as the owner thread. SWP_ASYNCWINDOWPOS
+  // returns before the owner applies the call, so a cross-thread caller
+  // cannot tell whether the bar actually changed bands, and a follow-up
+  // insert can land while the window is still in the old band. The
+  // applying flag is set before the call and cleared after it returns,
+  // which covers WM_WINDOWPOSCHANGED delivered inline to the owner. A hung
+  // owner is skipped so the watcher cannot block; the settle timer
+  // retries.
+  //
+  // Inserting after a topmost anchor messages the bar, not the anchor, and
+  // places the bar in the topmost band directly under that anchor. Do not
+  // call HWND_TOPMOST first when an anchor exists: that covers the anchor
+  // when the insert cannot be verified.
+  //
+  // Inserting a topmost bar after a non-topmost fullscreen window does not
+  // clear WS_EX_TOPMOST; that yield path follows up with HWND_NOTOPMOST.
   let bar_tid = unsafe { GetWindowThreadProcessId(bar, None) };
   let is_cross_thread =
     bar_tid != 0 && bar_tid != unsafe { GetCurrentThreadId() };
@@ -1078,8 +1363,6 @@ pub fn apply_docked_bar_action(bar_hwnd: isize, action: &DockedBarAction) {
     return;
   }
 
-  let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
-
   match action {
     DockedBarAction::NoOp => {}
     DockedBarAction::YieldBehindFocusedFullscreen {
@@ -1087,23 +1370,20 @@ pub fn apply_docked_bar_action(bar_hwnd: isize, action: &DockedBarAction) {
       fullscreen_is_topmost,
     } => {
       if *fullscreen_is_topmost {
-        let _ =
-          unsafe { SetWindowPos(bar, HWND_NOTOPMOST, 0, 0, 0, 0, flags) };
+        let _ = place_bar_z_order(bar, HWND_NOTOPMOST);
       } else {
         let fs = HWND(*fullscreen_hwnd as *mut c_void);
-        let placed =
-          unsafe { SetWindowPos(bar, fs, 0, 0, 0, 0, flags) }.is_ok();
+        let placed = place_bar_z_order(bar, fs).is_ok();
         if !placed
           || is_window_topmost(bar)
           || !window_is_above(*fullscreen_hwnd, bar_hwnd)
         {
-          let _ = unsafe {
-            SetWindowPos(bar, HWND_NOTOPMOST, 0, 0, 0, 0, flags)
-          };
-          if unsafe { SetWindowPos(bar, fs, 0, 0, 0, 0, flags) }.is_err() {
-            let _ =
-              unsafe { SetWindowPos(bar, HWND_BOTTOM, 0, 0, 0, 0, flags) };
-          }
+          let _ = place_bar_z_order(bar, HWND_NOTOPMOST);
+          // The second insert-after can still fail. Stop here.
+          // HWND_BOTTOM would bury the bar under every window, and it
+          // would stay there after the fullscreen window closes. The
+          // settle timer retries while that window is still alive.
+          let _ = place_bar_z_order(bar, fs);
         }
       }
     }
@@ -1112,40 +1392,75 @@ pub fn apply_docked_bar_action(bar_hwnd: isize, action: &DockedBarAction) {
       target_fullscreen,
     } => {
       if !is_window_topmost(bar) {
-        let _ =
-          unsafe { SetWindowPos(bar, HWND_TOPMOST, 0, 0, 0, 0, flags) };
+        remember_normal_band_predecessor(bar_hwnd);
       }
 
-      let mut anchored = false;
-      for &anchor in anchor_candidates {
-        let anchor_hwnd = HWND(anchor as *mut c_void);
-        if !hwnd_is_responsive(anchor_hwnd) {
-          continue;
-        }
-        let placed =
-          unsafe { SetWindowPos(bar, anchor_hwnd, 0, 0, 0, 0, flags) }
-            .is_ok();
-        if placed
-          && is_window_topmost(bar)
-          && window_is_above(bar_hwnd, *target_fullscreen)
-          && window_is_above(anchor, bar_hwnd)
+      if anchor_candidates.is_empty() {
+        if !is_window_topmost(bar)
+          || !window_is_above(bar_hwnd, *target_fullscreen)
         {
-          anchored = true;
-          break;
+          let _ = place_bar_z_order(bar, HWND_TOPMOST);
         }
-      }
+      } else {
+        let mut anchored = false;
+        for &anchor in anchor_candidates {
+          let anchor_hwnd = HWND(anchor as *mut c_void);
+          // Do not probe the anchor with SendMessageTimeout. Insert-after
+          // only messages `bar`. Elevated topmost windows (Task Manager)
+          // fail that probe and used to be skipped, leaving the bar above
+          // them after a bare HWND_TOPMOST.
+          let _ = place_bar_z_order(bar, anchor_hwnd);
+          if bar_is_seated_under_anchor(
+            bar,
+            bar_hwnd,
+            anchor,
+            *target_fullscreen,
+          ) {
+            anchored = true;
+            break;
+          }
+          // Insert-after can sit the bar directly under the anchor without
+          // setting WS_EX_TOPMOST. Enter the topmost band, then seat under
+          // the anchor again before returning. Stopping after the bare
+          // HWND_TOPMOST is what covers the anchor.
+          if !is_window_topmost(anchor_hwnd) {
+            continue;
+          }
+          let _ = place_bar_z_order(bar, HWND_TOPMOST);
+          let _ = place_bar_z_order(bar, anchor_hwnd);
+          if bar_is_seated_under_anchor(
+            bar,
+            bar_hwnd,
+            anchor,
+            *target_fullscreen,
+          ) {
+            anchored = true;
+            break;
+          }
+        }
 
-      if !anchored
-        && (!is_window_topmost(bar)
-          || !window_is_above(bar_hwnd, *target_fullscreen))
-      {
-        let _ =
-          unsafe { SetWindowPos(bar, HWND_TOPMOST, 0, 0, 0, 0, flags) };
+        // A still-topmost anchor that we failed to seat under must not be
+        // covered by a bare HWND_TOPMOST. Leave it for the settle retry.
+        // Fall back only when none of the anchors are topmost anymore.
+        if !anchored
+          && !anchor_still_topmost(anchor_candidates)
+          && (!is_window_topmost(bar)
+            || !window_is_above(bar_hwnd, *target_fullscreen))
+        {
+          let _ = place_bar_z_order(bar, HWND_TOPMOST);
+        }
       }
     }
     DockedBarAction::RestoreNormal => {
-      let _ =
-        unsafe { SetWindowPos(bar, HWND_NOTOPMOST, 0, 0, 0, 0, flags) };
+      if is_window_topmost(bar) {
+        let _ = place_bar_z_order(bar, HWND_NOTOPMOST);
+      }
+      let saved = take_normal_band_restore(bar_hwnd);
+      if let Some(pred) = saved.predecessor {
+        if predecessor_still_valid(bar_hwnd, pred) {
+          let _ = place_bar_z_order(bar, HWND(pred as *mut c_void));
+        }
+      }
     }
   }
 }
@@ -1159,11 +1474,61 @@ mod tests {
     Win32::UI::WindowsAndMessaging::{
       CreateWindowExW, DefWindowProcW, DestroyWindow, PeekMessageW,
       RegisterClassW, UnregisterClassW, HWND_TOP, PM_REMOVE, WNDCLASSW,
-      WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+      WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
     },
   };
 
   use super::*;
+
+  /// Serializes tests that create HWNDs, register bars, install the
+  /// watcher, or touch `TEST_FOREGROUND` / `DOCKED_BARS`. Those globals
+  /// are process-wide; parallel `cargo test` would otherwise race.
+  ///
+  /// Also holds [`WATCHER_APPLY_LOCK`] so a reconcile already in flight
+  /// cannot restack a HWND this test just created. The watcher-burst
+  /// test uses [`lock_native_tests_allowing_watcher`] instead: it has to
+  /// pump the watcher, and that thread needs the apply lock.
+  static NATIVE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+  struct NativeTestGuard {
+    _native: std::sync::MutexGuard<'static, ()>,
+    _apply: std::sync::MutexGuard<'static, ()>,
+  }
+
+  fn lock_native_tests() -> NativeTestGuard {
+    let native = NATIVE_TEST_LOCK
+      .lock()
+      .unwrap_or_else(|poison| poison.into_inner());
+    let apply = lock_watcher_apply();
+    NativeTestGuard {
+      _native: native,
+      _apply: apply,
+    }
+  }
+
+  fn lock_native_tests_allowing_watcher(
+  ) -> std::sync::MutexGuard<'static, ()> {
+    NATIVE_TEST_LOCK
+      .lock()
+      .unwrap_or_else(|poison| poison.into_inner())
+  }
+
+  fn clear_zorder_log() {
+    test_zorder_log()
+      .lock()
+      .unwrap_or_else(|poison| poison.into_inner())
+      .clear();
+  }
+
+  fn zorder_insert_afters(bar: isize) -> Vec<isize> {
+    test_zorder_log()
+      .lock()
+      .unwrap_or_else(|poison| poison.into_inner())
+      .iter()
+      .filter(|(logged_bar, _)| *logged_bar == bar)
+      .map(|(_, insert_after)| *insert_after)
+      .collect()
+  }
 
   fn obs(
     hwnd: isize,
@@ -1502,6 +1867,40 @@ mod tests {
       Self { hwnd, class_name }
     }
 
+    fn child_of(parent: HWND, name: &str) -> Self {
+      let class =
+        format!("ZebarDockedZOrderTest-{name}-{}", uuid::Uuid::new_v4());
+      let class_name: Vec<u16> =
+        class.encode_utf16().chain(Some(0)).collect();
+      let wc = WNDCLASSW {
+        lpfnWndProc: Some(test_wnd_proc),
+        lpszClassName: PCWSTR(class_name.as_ptr()),
+        ..Default::default()
+      };
+      let atom = unsafe { RegisterClassW(&wc) };
+      assert_ne!(atom, 0, "register class {name}");
+
+      let title: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+      let hwnd = unsafe {
+        CreateWindowExW(
+          WS_EX_NOACTIVATE,
+          PCWSTR(class_name.as_ptr()),
+          PCWSTR(title.as_ptr()),
+          WS_CHILD | WS_VISIBLE,
+          0,
+          0,
+          80,
+          40,
+          parent,
+          None,
+          None,
+          None,
+        )
+      }
+      .expect("create child window");
+      Self { hwnd, class_name }
+    }
+
     fn raw(&self) -> isize {
       self.hwnd.0 as isize
     }
@@ -1509,6 +1908,7 @@ mod tests {
 
   impl Drop for SyntheticHwnd {
     fn drop(&mut self) {
+      forget_normal_band_restore(self.raw());
       unsafe {
         let _ = DestroyWindow(self.hwnd);
         let _ = UnregisterClassW(PCWSTR(self.class_name.as_ptr()), None);
@@ -1544,6 +1944,7 @@ mod tests {
   #[test]
   fn native_hwnd_bar_rises_above_unfocused_normal_and_topmost_fullscreen_and_yields_when_focused(
   ) {
+    let _native = lock_native_tests();
     let probe = SyntheticHwnd::new(
       "probe",
       ScreenRect::new(0, 0, 100, 100),
@@ -1729,6 +2130,7 @@ mod tests {
   #[test]
   fn unreconciled_normal_docked_bar_reproduces_bug_and_reconcile_recovers_without_moving_game(
   ) {
+    let _native = lock_native_tests();
     let probe = SyntheticHwnd::new(
       "probe-repro",
       ScreenRect::new(0, 0, 100, 100),
@@ -1789,6 +2191,7 @@ mod tests {
   #[test]
   fn native_hwnd_same_monitor_overlap_non_fullscreen_does_not_promote_bar_but_near_fullscreen_does(
   ) {
+    let _native = lock_native_tests();
     let probe = SyntheticHwnd::new(
       "probe-overlap",
       ScreenRect::new(0, 0, 100, 100),
@@ -1855,6 +2258,7 @@ mod tests {
   {
     use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
 
+    let _native = lock_native_tests();
     let bar = SyntheticHwnd::new(
       "subclass-bar",
       ScreenRect::new(0, 0, 400, 26),
@@ -1966,6 +2370,7 @@ mod tests {
 
   #[test]
   fn reconcile_repairs_topmost_bar_that_covers_unrelated_topmost() {
+    let _native = lock_native_tests();
     let probe = SyntheticHwnd::new(
       "probe-overshoot",
       ScreenRect::new(0, 0, 100, 100),
@@ -2042,6 +2447,7 @@ mod tests {
   #[test]
   fn cross_thread_apply_promotes_below_unrelated_topmost_and_yields_behind_focused_game(
   ) {
+    let _native = lock_native_tests();
     let probe = SyntheticHwnd::new(
       "probe-xthread",
       ScreenRect::new(0, 0, 100, 100),
@@ -2211,6 +2617,7 @@ mod tests {
   #[test]
   fn watcher_burst_yields_when_new_fullscreen_becomes_focused_without_another_event(
   ) {
+    let _native = lock_native_tests_allowing_watcher();
     let probe = SyntheticHwnd::new(
       "probe-burst",
       ScreenRect::new(0, 0, 100, 100),
@@ -2317,5 +2724,282 @@ mod tests {
       pump_ms(20);
     }
     pred()
+  }
+
+  #[test]
+  fn anchored_promote_does_not_call_hwnd_topmost_while_anchor_is_topmost()
+  {
+    let _native = lock_native_tests();
+    let probe = SyntheticHwnd::new(
+      "probe-anchor",
+      ScreenRect::new(0, 0, 100, 100),
+      false,
+      true,
+    );
+    let mon = monitor_rect_for_window(probe.hwnd).expect("monitor rect");
+    drop(probe);
+
+    let bar_rect =
+      ScreenRect::new(mon.left, mon.top, mon.right, mon.top + 26);
+    let unrel_rect = ScreenRect::new(
+      mon.left + 80,
+      mon.top,
+      mon.left + 280,
+      mon.top + 160,
+    );
+
+    let unrel = SyntheticHwnd::new("unrel-anchor", unrel_rect, true, true);
+    let bar = SyntheticHwnd::new("bar-anchor", bar_rect, false, true);
+    let game = SyntheticHwnd::new("game-anchor", mon, false, true);
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    unsafe {
+      let _ = SetWindowPos(game.hwnd, HWND_TOP, 0, 0, 0, 0, flags);
+      let _ = SetWindowPos(bar.hwnd, game.hwnd, 0, 0, 0, 0, flags);
+      let _ = SetWindowPos(unrel.hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+    }
+    assert!(
+      is_window_topmost(unrel.hwnd),
+      "setup anchor must be topmost"
+    );
+    assert!(
+      window_is_above(unrel.raw(), game.raw()),
+      "setup must keep the topmost anchor above the fullscreen window"
+    );
+    assert!(
+      window_is_above(game.raw(), bar.raw()),
+      "setup must keep the fullscreen window above the bar"
+    );
+    assert!(!is_window_topmost(bar.hwnd));
+
+    clear_zorder_log();
+    // Production apply runs on the watcher thread, not the window owner.
+    apply_from_other_thread(
+      bar.raw(),
+      DockedBarAction::PromoteAboveUnfocusedFullscreen {
+        anchor_candidates: vec![unrel.raw()],
+        target_fullscreen: game.raw(),
+      },
+    );
+
+    let inserts = zorder_insert_afters(bar.raw());
+    let bare_topmost = HWND_TOPMOST.0 as isize;
+    assert!(
+      inserts.contains(&unrel.raw()),
+      "anchored promote must insert after the topmost anchor, inserts={inserts:?}"
+    );
+    for (index, insert_after) in inserts.iter().enumerate() {
+      if *insert_after == bare_topmost {
+        assert_eq!(
+          inserts.get(index + 1),
+          Some(&unrel.raw()),
+          "HWND_TOPMOST must be paired with insert-after the anchor before apply returns: {inserts:?}"
+        );
+      }
+    }
+    assert!(
+      is_window_topmost(bar.hwnd),
+      "anchored promote must leave the bar topmost, inserts={inserts:?}"
+    );
+    assert!(
+      window_is_above(bar.raw(), game.raw()),
+      "bar must sit above the unfocused fullscreen window"
+    );
+    assert!(
+      window_is_above(unrel.raw(), bar.raw()),
+      "bar must stay below the unrelated topmost anchor"
+    );
+    assert!(is_window_topmost(unrel.hwnd));
+  }
+
+  #[test]
+  fn child_foreground_resolves_to_fullscreen_root_and_bar_yields() {
+    let _native = lock_native_tests();
+    let probe = SyntheticHwnd::new(
+      "probe-child",
+      ScreenRect::new(0, 0, 100, 100),
+      false,
+      true,
+    );
+    let mon = monitor_rect_for_window(probe.hwnd).expect("monitor rect");
+    let ambient = ambient_fullscreen_hwnds(probe.hwnd);
+    drop(probe);
+
+    let bar_rect =
+      ScreenRect::new(mon.left, mon.top, mon.right, mon.top + 26);
+    let fullscreen = SyntheticHwnd::new("fs-root", mon, false, true);
+    let child = SyntheticHwnd::child_of(fullscreen.hwnd, "fs-child");
+    let bar = SyntheticHwnd::new("bar-child", bar_rect, true, true);
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    unsafe {
+      let _ =
+        SetWindowPos(fullscreen.hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+      let _ = SetWindowPos(bar.hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+    }
+    assert_eq!(
+      root_foreground_hwnd(child.raw()),
+      fullscreen.raw(),
+      "GA_ROOT of a child foreground HWND must be the top-level fullscreen window"
+    );
+    assert!(
+      is_window_topmost(bar.hwnd),
+      "setup bar must be topmost so a missed fullscreen match cannot hide as NoOp"
+    );
+
+    let action = reconcile_docked_bar_with_foreground_excluding(
+      bar.raw(),
+      Some(child.raw()),
+      &ambient,
+    );
+    assert!(
+      matches!(
+        action,
+        DockedBarAction::YieldBehindFocusedFullscreen {
+          fullscreen_hwnd,
+          ..
+        } if fullscreen_hwnd == fullscreen.raw()
+      ),
+      "child foreground must yield behind the fullscreen root, got {action:?}"
+    );
+    assert!(
+      window_is_above(fullscreen.raw(), bar.raw()),
+      "focused fullscreen root must cover the bar"
+    );
+    assert!(!is_window_topmost(bar.hwnd));
+  }
+
+  #[test]
+  fn normal_band_predecessor_restored_after_topmost_fullscreen_yield() {
+    let _native = lock_native_tests();
+    let probe = SyntheticHwnd::new(
+      "probe-pred",
+      ScreenRect::new(0, 0, 100, 100),
+      false,
+      true,
+    );
+    let mon = monitor_rect_for_window(probe.hwnd).expect("monitor rect");
+    let ambient = ambient_fullscreen_hwnds(probe.hwnd);
+    drop(probe);
+
+    let bar_rect =
+      ScreenRect::new(mon.left, mon.top, mon.right, mon.top + 26);
+    let widget_rect = ScreenRect::new(
+      mon.left + 40,
+      mon.top,
+      mon.left + 360,
+      mon.top + 180,
+    );
+    let tiled_rect = ScreenRect::new(
+      mon.left,
+      mon.top + 200,
+      mon.left + mon.width() / 2,
+      mon.bottom,
+    );
+
+    let widget =
+      SyntheticHwnd::new("float-widget", widget_rect, false, true);
+    let bar = SyntheticHwnd::new("bar-pred", bar_rect, false, true);
+    let tiled = SyntheticHwnd::new("tiled-pred", tiled_rect, false, true);
+    let game = SyntheticHwnd::new("game-pred", mon, true, true);
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    unsafe {
+      let _ = SetWindowPos(widget.hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+      let _ = SetWindowPos(bar.hwnd, widget.hwnd, 0, 0, 0, 0, flags);
+      let _ = SetWindowPos(tiled.hwnd, bar.hwnd, 0, 0, 0, 0, flags);
+    }
+    assert!(
+      window_is_above(game.raw(), widget.raw()),
+      "topmost fullscreen window must start above the floating widget"
+    );
+    assert!(
+      window_is_above(widget.raw(), bar.raw()),
+      "floating widget must start above the bar"
+    );
+    assert_eq!(
+      find_normal_band_predecessor(bar.raw()),
+      Some(widget.raw()),
+      "the window immediately above the bar must be the floating widget"
+    );
+
+    let promoted = reconcile_docked_bar_with_foreground_excluding(
+      bar.raw(),
+      Some(tiled.raw()),
+      &ambient,
+    );
+    assert!(
+      matches!(
+        promoted,
+        DockedBarAction::PromoteAboveUnfocusedFullscreen { .. }
+      ),
+      "unfocused topmost fullscreen window must promote the bar, got {promoted:?}"
+    );
+    assert!(is_window_topmost(bar.hwnd));
+    assert!(window_is_above(bar.raw(), game.raw()));
+    assert!(
+      normal_band_restore_pending(bar.raw()),
+      "first promotion must remember that the normal band needs a restore"
+    );
+    assert_eq!(
+      normal_band_restore_map()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .get(&bar.raw())
+        .and_then(|state| state.predecessor),
+      Some(widget.raw())
+    );
+
+    let yielded = reconcile_docked_bar_with_foreground_excluding(
+      bar.raw(),
+      Some(game.raw()),
+      &ambient,
+    );
+    assert!(
+      matches!(
+        yielded,
+        DockedBarAction::YieldBehindFocusedFullscreen {
+          fullscreen_is_topmost: true,
+          ..
+        }
+      ),
+      "focusing the topmost fullscreen window must yield, got {yielded:?}"
+    );
+    assert!(!is_window_topmost(bar.hwnd));
+    assert!(window_is_above(game.raw(), bar.raw()));
+    assert!(
+      window_is_above(bar.raw(), widget.raw()),
+      "HWND_NOTOPMOST leaves the bar at the top of the normal band, above the widget"
+    );
+    assert!(
+      normal_band_restore_pending(bar.raw()),
+      "yielding to a topmost fullscreen window must keep the saved predecessor"
+    );
+
+    drop(game);
+    let restored = reconcile_docked_bar_with_foreground_excluding(
+      bar.raw(),
+      Some(tiled.raw()),
+      &ambient,
+    );
+    assert_eq!(
+      restored,
+      DockedBarAction::RestoreNormal,
+      "closing the fullscreen window must restore the normal band even though the bar is no longer topmost"
+    );
+    assert!(!is_window_topmost(bar.hwnd));
+    assert!(
+      window_is_above(widget.raw(), bar.raw()),
+      "bar must return below the floating widget that was above it before promotion"
+    );
+    assert!(
+      !normal_band_restore_pending(bar.raw()),
+      "the saved predecessor is consumed by that one restore"
+    );
+
+    let again = reconcile_docked_bar_with_foreground_excluding(
+      bar.raw(),
+      Some(tiled.raw()),
+      &ambient,
+    );
+    assert_eq!(again, DockedBarAction::NoOp);
+    assert!(window_is_above(widget.raw(), bar.raw()));
   }
 }

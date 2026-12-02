@@ -52,7 +52,10 @@ mod win_repro {
     Win32::{
       Foundation::{BOOL, HWND, LPARAM, LRESULT, RECT, WPARAM},
       Graphics::{
-        Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED},
+        Dwm::{
+          DwmGetWindowAttribute, DWMWA_CLOAKED,
+          DWMWA_EXTENDED_FRAME_BOUNDS,
+        },
         Gdi::{
           GetMonitorInfoW, MonitorFromWindow, MONITORINFO,
           MONITOR_DEFAULTTONEAREST,
@@ -64,10 +67,10 @@ mod win_repro {
         GetWindowLongPtrW, GetWindowRect, GetWindowTextW, IsIconic,
         IsWindowVisible, PeekMessageW, RegisterClassW,
         SetForegroundWindow, SetWindowPos, TranslateMessage,
-        UnregisterClassW, GWL_EXSTYLE, GW_HWNDNEXT, HWND_TOP, MSG,
-        PM_REMOVE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WNDCLASSW,
-        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-        WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+        UnregisterClassW, GWL_EXSTYLE, GW_HWNDNEXT, HWND_TOP,
+        HWND_TOPMOST, MSG, PM_REMOVE, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
       },
     },
   };
@@ -292,13 +295,95 @@ mod win_repro {
     }
   }
 
+  /// Same rect source as production `visible_window_rect`: extended frame
+  /// bounds, then `GetWindowRect` when DWM has no non-empty rect.
+  fn visible_window_rect(hwnd: HWND) -> Option<RECT> {
+    let mut rect = RECT::default();
+    let dwm_ok = unsafe {
+      DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_EXTENDED_FRAME_BOUNDS,
+        (&mut rect as *mut RECT).cast::<c_void>(),
+        size_of::<RECT>() as u32,
+      )
+    };
+    if dwm_ok.is_ok() && rect.right > rect.left && rect.bottom > rect.top {
+      return Some(rect);
+    }
+
+    let mut win_rect = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut win_rect) }.is_ok()
+      && win_rect.right > win_rect.left
+      && win_rect.bottom > win_rect.top
+    {
+      return Some(win_rect);
+    }
+    None
+  }
+
+  fn monitor_rect_of(hwnd: HWND) -> Option<RECT> {
+    let hmon =
+      unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    if hmon.0.is_null() {
+      return None;
+    }
+    let mut mi = MONITORINFO {
+      cbSize: size_of::<MONITORINFO>() as u32,
+      ..Default::default()
+    };
+    let ok: BOOL = unsafe { GetMonitorInfoW(hmon, &mut mi) };
+    if ok.as_bool() {
+      Some(mi.rcMonitor)
+    } else {
+      None
+    }
+  }
+
+  /// Docked AppBar shape: a thin strip that touches a monitor edge and
+  /// runs along most of that edge. Floating `Zebar - ` widgets are skipped
+  /// so a live repro does not attach to them. Explicit `--bar-hwnd` is
+  /// applied by the caller before this search.
+  fn is_docked_edge_strip(hwnd: HWND) -> bool {
+    let Some(rect) = visible_window_rect(hwnd) else {
+      return false;
+    };
+    let Some(mon) = monitor_rect_of(hwnd) else {
+      return false;
+    };
+    const EDGE_TOL: i32 = 2;
+    const THIN_MAX: i32 = 200;
+    let width = rect.right - rect.left;
+    let height = rect.bottom - rect.top;
+    let mon_w = mon.right - mon.left;
+    let mon_h = mon.bottom - mon.top;
+    if width <= 0 || height <= 0 || mon_w <= 0 || mon_h <= 0 {
+      return false;
+    }
+    let touches_top = rect.top <= mon.top + EDGE_TOL;
+    let touches_bottom = rect.bottom >= mon.bottom - EDGE_TOL;
+    let touches_left = rect.left <= mon.left + EDGE_TOL;
+    let touches_right = rect.right >= mon.right - EDGE_TOL;
+    let spans_width = width * 2 >= mon_w;
+    let spans_height = height * 2 >= mon_h;
+    let thin_height = height <= THIN_MAX && height * 2 < mon_h;
+    let thin_width = width <= THIN_MAX && width * 2 < mon_w;
+    ((touches_top || touches_bottom) && thin_height && spans_width)
+      || ((touches_left || touches_right) && thin_width && spans_height)
+  }
+
   fn find_live_zebar_bar() -> Option<HWND> {
     let mut cur = unsafe { GetTopWindow(None) }.ok()?;
+    let mut fallback = None;
     while !cur.0.is_null() {
       if unsafe { IsWindowVisible(cur) }.as_bool() {
         let title = window_text(cur);
         if title.starts_with("Zebar - ") {
-          return Some(cur);
+          if is_docked_edge_strip(cur) {
+            return Some(cur);
+          }
+          if fallback.is_none() {
+            fallback = Some(cur);
+          }
         }
       }
       cur = match unsafe { GetWindow(cur, GW_HWNDNEXT) } {
@@ -306,7 +391,7 @@ mod win_repro {
         Err(_) => break,
       };
     }
-    None
+    fallback
   }
 
   fn monitor_info(hwnd: HWND) -> MONITORINFO {
@@ -563,10 +648,9 @@ mod win_repro {
     bar: HWND,
     monitor: RECT,
   ) -> Vec<FullscreenHit> {
-    let mut bar_rect = RECT::default();
-    if unsafe { GetWindowRect(bar, &mut bar_rect) }.is_err() {
+    let Some(bar_rect) = visible_window_rect(bar) else {
       return Vec::new();
-    }
+    };
     let mut hits = Vec::new();
     let mut cur = match unsafe { GetTopWindow(None) } {
       Ok(hwnd) => hwnd,
@@ -577,16 +661,17 @@ mod win_repro {
       let iconic = unsafe { IsIconic(cur) }.as_bool();
       if cur != bar && visible && !iconic && !is_cloaked(cur) {
         let class_name = window_class(cur);
-        let mut window_rect = RECT::default();
-        if !is_shell_or_desktop_class(&class_name)
-          && unsafe { GetWindowRect(cur, &mut window_rect) }.is_ok()
-          && rects_overlap(window_rect, bar_rect)
-          && rect_covers_monitor(window_rect, monitor)
-        {
-          hits.push(FullscreenHit {
-            hwnd: cur,
-            class_name,
-          });
+        if !is_shell_or_desktop_class(&class_name) {
+          if let Some(window_rect) = visible_window_rect(cur) {
+            if rects_overlap(window_rect, bar_rect)
+              && rect_covers_monitor(window_rect, monitor)
+            {
+              hits.push(FullscreenHit {
+                hwnd: cur,
+                class_name,
+              });
+            }
+          }
         }
       }
       cur = match unsafe { GetWindow(cur, GW_HWNDNEXT) } {
@@ -689,6 +774,20 @@ mod win_repro {
     }
   }
 
+  fn raise_to_topmost(hwnd: HWND) {
+    let _ = unsafe {
+      SetWindowPos(
+        hwnd,
+        HWND_TOPMOST,
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+      )
+    };
+  }
+
   /// Bug 1: docked `zOrder: normal` bar vs borderless fullscreen z-order.
   fn run_bug1(
     options: &ReproOptions,
@@ -711,9 +810,18 @@ mod win_repro {
       };
       let game =
         SynthWindow::create(label, mon, WS_POPUP | WS_VISIBLE, ex);
+      // A new WS_EX_TOPMOST fullscreen window is inserted above `unrel`.
+      // Put `unrel` back at the top of the topmost band so the
+      // unrel-above-bar check is actually reachable.
+      if topmost_game {
+        raise_to_topmost(unrel.hwnd);
+      }
       pump_ms(120);
 
       for cycle in 1..=BUG1_CYCLES {
+        if topmost_game {
+          raise_to_topmost(unrel.hwnd);
+        }
         unsafe {
           let _ = SetForegroundWindow(game.hwnd);
         }
@@ -731,6 +839,9 @@ mod win_repro {
           failures,
         );
 
+        if topmost_game {
+          raise_to_topmost(unrel.hwnd);
+        }
         unsafe {
           let _ = SetForegroundWindow(peer.hwnd);
         }
