@@ -397,7 +397,133 @@ pub fn reconcile_docked_bar_with_foreground(
   action
 }
 
-fn reconcile_all_docked_bars() {
+/// How many extra reconciles to run after the watcher first sees a
+/// fullscreen HWND, and after an apply that did not stick.
+///
+/// 16 × 35ms covers the repro's 120ms post-create pump plus the
+/// foreground transition that follows it. A one-shot settle does not:
+/// creation's show/location reconcile runs while that popup is not yet
+/// foreground, and the live desktop then left the topmost bar in place
+/// for the whole first focus interval.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SettleBurst {
+  remaining: u32,
+}
+
+impl SettleBurst {
+  const NEW_FULLSCREEN_TICKS: u32 = 16;
+  const UNRESOLVED_TICKS: u32 = 4;
+
+  fn on_immediate(self, new_fullscreen: bool, unresolved: bool) -> Self {
+    self.extend(new_fullscreen, unresolved, true)
+  }
+
+  fn on_debounced(self, new_fullscreen: bool, unresolved: bool) -> Self {
+    self.extend(new_fullscreen, unresolved, false)
+  }
+
+  fn on_tick(self, new_fullscreen: bool) -> Self {
+    // Ticks only count down. Refilling on `unresolved` here would retry
+    // a stuck apply forever. A new fullscreen HWND still starts a full
+    // burst, because that is the creation race this timer exists for.
+    let next = Self {
+      remaining: self.remaining.saturating_sub(1),
+    };
+    if new_fullscreen {
+      next.extend(true, false, false)
+    } else {
+      next
+    }
+  }
+
+  fn extend(
+    mut self,
+    new_fullscreen: bool,
+    unresolved: bool,
+    follow_up: bool,
+  ) -> Self {
+    if new_fullscreen {
+      self.remaining = Self::NEW_FULLSCREEN_TICKS;
+    } else if unresolved {
+      self.remaining = self.remaining.max(Self::UNRESOLVED_TICKS);
+    } else if follow_up {
+      self.remaining = self.remaining.max(1);
+    }
+    self
+  }
+
+  fn pending(self) -> bool {
+    self.remaining > 0
+  }
+}
+
+#[cfg(test)]
+static TEST_FOREGROUND: Mutex<Option<Option<isize>>> = Mutex::new(None);
+
+#[cfg(test)]
+static TEST_BURST_REMAINING: std::sync::atomic::AtomicU32 =
+  std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(test)]
+struct TestForeground {
+  prev: Option<Option<isize>>,
+}
+
+#[cfg(test)]
+fn force_test_foreground(hwnd: Option<isize>) -> TestForeground {
+  let mut slot = TEST_FOREGROUND
+    .lock()
+    .unwrap_or_else(|poison| poison.into_inner());
+  let prev = *slot;
+  *slot = Some(hwnd);
+  TestForeground { prev }
+}
+
+#[cfg(test)]
+impl Drop for TestForeground {
+  fn drop(&mut self) {
+    if let Ok(mut slot) = TEST_FOREGROUND.lock() {
+      *slot = self.prev;
+    }
+  }
+}
+
+fn publish_burst_remaining(remaining: u32) {
+  #[cfg(test)]
+  TEST_BURST_REMAINING
+    .store(remaining, std::sync::atomic::Ordering::SeqCst);
+  #[cfg(not(test))]
+  let _ = remaining;
+}
+
+#[cfg(test)]
+fn test_burst_remaining() -> u32 {
+  TEST_BURST_REMAINING.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+fn snapshot_fullscreen_hwnds(snapshot: &DockedBarSnapshot) -> Vec<isize> {
+  snapshot
+    .windows_top_to_bottom
+    .iter()
+    .filter(|window| {
+      window.hwnd != snapshot.bar_hwnd
+        && !snapshot.excluded_bar_hwnds.contains(&window.hwnd)
+        && is_fullscreen_covering_monitor(
+          window,
+          &snapshot.monitor_rect,
+          &snapshot.bar_rect,
+        )
+    })
+    .map(|window| window.hwnd)
+    .collect()
+}
+
+/// Reconciles every registered bar. Returns whether any bar still needs
+/// a change after apply, and whether a fullscreen HWND appeared that was
+/// not in `seen_fullscreen`.
+fn reconcile_registered_bars(
+  seen_fullscreen: &mut HashSet<isize>,
+) -> (bool, bool) {
   let bars: Vec<isize> = {
     let mut guard = docked_bars()
       .lock()
@@ -408,16 +534,47 @@ fn reconcile_all_docked_bars() {
   };
 
   if bars.is_empty() {
-    return;
+    seen_fullscreen.clear();
+    return (false, false);
   }
 
   let fg = live_foreground_hwnd();
-  for bar_hwnd in bars {
-    reconcile_docked_bar_with_foreground(bar_hwnd, fg);
+  let mut current_fullscreen = HashSet::new();
+  let mut unresolved = false;
+
+  for &bar_hwnd in &bars {
+    let action = reconcile_docked_bar_with_foreground(bar_hwnd, fg);
+    let Some(latest) = snapshot_for_bar(bar_hwnd, fg, &bars) else {
+      if action != DockedBarAction::NoOp {
+        unresolved = true;
+      }
+      continue;
+    };
+    if action != DockedBarAction::NoOp
+      && compute_docked_bar_action(&latest) != DockedBarAction::NoOp
+    {
+      unresolved = true;
+    }
+    current_fullscreen.extend(snapshot_fullscreen_hwnds(&latest));
   }
+
+  let new_fullscreen = current_fullscreen
+    .iter()
+    .any(|hwnd| !seen_fullscreen.contains(hwnd));
+  *seen_fullscreen = current_fullscreen;
+  (unresolved, new_fullscreen)
 }
 
 fn live_foreground_hwnd() -> Option<isize> {
+  #[cfg(test)]
+  {
+    if let Ok(slot) = TEST_FOREGROUND.lock() {
+      if let Some(forced) = *slot {
+        return forced;
+      }
+    }
+  }
+
   let hwnd = unsafe { GetForegroundWindow() };
   if hwnd.0.is_null() {
     None
@@ -502,20 +659,22 @@ fn watcher_thread_main(ready_tx: mpsc::Sender<u32>) {
 
   let _ = ready_tx.send(tid);
 
+  let mut seen_fullscreen = HashSet::new();
+  let mut burst = SettleBurst::default();
   let mut settle_timer_id: usize = 0;
   let mut debounce_timer_id: usize = 0;
+  publish_burst_remaining(0);
 
   while unsafe { GetMessageW(&mut msg, HWND(std::ptr::null_mut()), 0, 0) }
     .as_bool()
   {
     match msg.message {
       WM_RECONCILE_IMMEDIATE => {
-        reconcile_all_docked_bars();
-        if settle_timer_id != 0 {
-          let _ = unsafe { KillTimer(None, settle_timer_id) };
-        }
-        settle_timer_id =
-          unsafe { SetTimer(None, 0, SETTLE_TIMER_MS, None) };
+        let (unresolved, new_fullscreen) =
+          reconcile_registered_bars(&mut seen_fullscreen);
+        burst = burst.on_immediate(new_fullscreen, unresolved);
+        publish_burst_remaining(burst.remaining);
+        arm_settle_timer(&mut settle_timer_id, burst.pending());
       }
       WM_RECONCILE_DEBOUNCED => {
         if debounce_timer_id == 0 {
@@ -525,14 +684,22 @@ fn watcher_thread_main(ready_tx: mpsc::Sender<u32>) {
       }
       WM_TIMER => {
         let timer_id = msg.wParam.0;
-        if timer_id == settle_timer_id {
+        if timer_id == settle_timer_id && settle_timer_id != 0 {
           let _ = unsafe { KillTimer(None, settle_timer_id) };
           settle_timer_id = 0;
-          reconcile_all_docked_bars();
-        } else if timer_id == debounce_timer_id {
+          let (_unresolved, new_fullscreen) =
+            reconcile_registered_bars(&mut seen_fullscreen);
+          burst = burst.on_tick(new_fullscreen);
+          publish_burst_remaining(burst.remaining);
+          arm_settle_timer(&mut settle_timer_id, burst.pending());
+        } else if timer_id == debounce_timer_id && debounce_timer_id != 0 {
           let _ = unsafe { KillTimer(None, debounce_timer_id) };
           debounce_timer_id = 0;
-          reconcile_all_docked_bars();
+          let (unresolved, new_fullscreen) =
+            reconcile_registered_bars(&mut seen_fullscreen);
+          burst = burst.on_debounced(new_fullscreen, unresolved);
+          publish_burst_remaining(burst.remaining);
+          arm_settle_timer(&mut settle_timer_id, burst.pending());
         }
       }
       _ => unsafe {
@@ -541,6 +708,16 @@ fn watcher_thread_main(ready_tx: mpsc::Sender<u32>) {
       },
     }
   }
+}
+
+fn arm_settle_timer(timer_id: &mut usize, pending: bool) {
+  if !pending {
+    return;
+  }
+  if *timer_id != 0 {
+    let _ = unsafe { KillTimer(None, *timer_id) };
+  }
+  *timer_id = unsafe { SetTimer(None, 0, SETTLE_TIMER_MS, None) };
 }
 
 unsafe extern "system" fn win_event_proc(
@@ -1911,5 +2088,155 @@ mod tests {
     assert!(window_is_above(top_game.raw(), bar.raw()));
     assert!(is_window_topmost(unrel.hwnd));
     assert!(is_window_topmost(top_game.hwnd));
+  }
+
+  #[test]
+  fn settle_burst_spans_the_first_focus_of_a_new_fullscreen_window() {
+    let mut burst = SettleBurst::default();
+    // Show/location is debounced and runs before SetForegroundWindow.
+    burst = burst.on_debounced(true, false);
+    assert_eq!(burst.remaining, SettleBurst::NEW_FULLSCREEN_TICKS);
+    // The repro pumps 120ms (~4 ticks) before focusing the new popup.
+    for _ in 0..4 {
+      burst = burst.on_tick(false);
+    }
+    assert!(
+      burst.pending(),
+      "burst must still be running when the first focus lands"
+    );
+    let left = burst.remaining;
+    for _ in 0..left {
+      burst = burst.on_tick(false);
+    }
+    assert!(!burst.pending());
+
+    // A later focus of an already-known window keeps the one-shot settle.
+    burst = burst.on_immediate(false, false);
+    assert_eq!(burst.remaining, 1);
+    burst = burst.on_tick(false);
+    assert!(!burst.pending());
+
+    // Quiet location changes must not keep the watcher awake.
+    burst = burst.on_debounced(false, false);
+    assert!(!burst.pending());
+
+    // An apply that did not stick is retried from the event, then ticks
+    // count down without refilling.
+    burst = burst.on_immediate(false, true);
+    assert!(burst.remaining >= SettleBurst::UNRESOLVED_TICKS);
+    let before = burst.remaining;
+    burst = burst.on_tick(false);
+    assert_eq!(burst.remaining, before - 1);
+  }
+
+  #[test]
+  fn watcher_burst_yields_when_new_fullscreen_becomes_focused_without_another_event(
+  ) {
+    let probe = SyntheticHwnd::new(
+      "probe-burst",
+      ScreenRect::new(0, 0, 100, 100),
+      false,
+      true,
+    );
+    let mon = monitor_rect_for_window(probe.hwnd).expect("monitor rect");
+    drop(probe);
+
+    let bar_rect =
+      ScreenRect::new(mon.left, mon.top, mon.right, mon.top + 26);
+    let peer_rect = ScreenRect::new(
+      mon.left,
+      mon.top + 26,
+      mon.left + mon.width() / 2,
+      mon.bottom,
+    );
+    let unrel_rect = ScreenRect::new(
+      mon.left + 80,
+      mon.top,
+      mon.left + 280,
+      mon.top + 160,
+    );
+
+    let unrel = SyntheticHwnd::new("unrel-burst", unrel_rect, true, true);
+    let bar = SyntheticHwnd::new("bar-burst", bar_rect, false, true);
+    let peer = SyntheticHwnd::new("peer-burst", peer_rect, false, true);
+    let moonlight = SyntheticHwnd::new("moon-burst", mon, false, true);
+    let fg = force_test_foreground(Some(peer.raw()));
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    unsafe {
+      let _ = SetWindowPos(bar.hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+    }
+    let _unregister = UnregisterOnDrop(bar.raw());
+    register_docked_bar(bar.raw());
+    install_docked_bar_subclass(bar.raw());
+
+    pump_ms(150);
+    let _ = pump_until_pred(1000, || test_burst_remaining() > 0);
+    assert!(
+      pump_until_pred(3000, || test_burst_remaining() == 0),
+      "startup settle burst should finish before the new fullscreen window"
+    );
+    assert!(
+      is_window_topmost(bar.hwnd),
+      "bar must stay topmost above the pre-existing unfocused fullscreen window"
+    );
+    assert!(
+      window_is_above(bar.raw(), moonlight.raw()),
+      "bar must be above the pre-existing unfocused fullscreen window"
+    );
+    assert!(is_window_topmost(unrel.hwnd));
+    assert!(
+      window_is_above(unrel.raw(), bar.raw()),
+      "unrelated topmost window must stay above the bar"
+    );
+
+    let game = SyntheticHwnd::new("game-burst", mon, false, true);
+    // Creation's show/location reconcile, delivered before focus.
+    request_reconcile(WM_RECONCILE_DEBOUNCED);
+    assert!(
+      pump_until_pred(1000, || test_burst_remaining() > 0),
+      "a newly created fullscreen window must arm a settle burst"
+    );
+    assert!(
+      is_window_topmost(bar.hwnd),
+      "burst must leave the bar topmost while the new fullscreen window is unfocused"
+    );
+
+    // First focus arrives with no further win-event. Cycle 2a on the live
+    // desktop delivered that event; cycle 1a did not.
+    drop(fg);
+    let _fg = force_test_foreground(Some(game.raw()));
+    assert!(
+      pump_until_pred(1500, || {
+        !is_window_topmost(bar.hwnd) && window_is_above(game.raw(), bar.raw())
+      }),
+      "settle burst must yield the topmost bar behind the newly focused fullscreen window"
+    );
+    assert!(
+      is_window_topmost(unrel.hwnd),
+      "yield must not demote the unrelated topmost window"
+    );
+    assert!(
+      window_is_above(unrel.raw(), bar.raw()),
+      "unrelated topmost window must stay above the bar after yield"
+    );
+  }
+
+  struct UnregisterOnDrop(isize);
+
+  impl Drop for UnregisterOnDrop {
+    fn drop(&mut self) {
+      unregister_docked_bar(self.0);
+    }
+  }
+
+  fn pump_until_pred(ms: u64, mut pred: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_millis(ms);
+    while Instant::now() < deadline {
+      if pred() {
+        return true;
+      }
+      pump_ms(20);
+    }
+    pred()
   }
 }

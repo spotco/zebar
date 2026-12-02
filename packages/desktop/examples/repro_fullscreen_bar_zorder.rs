@@ -51,18 +51,22 @@ mod win_repro {
     core::PCWSTR,
     Win32::{
       Foundation::{BOOL, HWND, LPARAM, LRESULT, RECT, WPARAM},
-      Graphics::Gdi::{
-        GetMonitorInfoW, MonitorFromWindow, MONITORINFO,
-        MONITOR_DEFAULTTONEAREST,
+      Graphics::{
+        Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED},
+        Gdi::{
+          GetMonitorInfoW, MonitorFromWindow, MONITORINFO,
+          MONITOR_DEFAULTTONEAREST,
+        },
       },
       UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
         GetClassNameW, GetForegroundWindow, GetTopWindow, GetWindow,
-        GetWindowLongPtrW, GetWindowRect, GetWindowTextW, IsWindowVisible,
-        PeekMessageW, RegisterClassW, SetForegroundWindow, SetWindowPos,
-        TranslateMessage, UnregisterClassW, GWL_EXSTYLE, GW_HWNDNEXT,
-        HWND_TOP, MSG, PM_REMOVE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-        WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        GetWindowLongPtrW, GetWindowRect, GetWindowTextW, IsIconic,
+        IsWindowVisible, PeekMessageW, RegisterClassW,
+        SetForegroundWindow, SetWindowPos, TranslateMessage,
+        UnregisterClassW, GWL_EXSTYLE, GW_HWNDNEXT, HWND_TOP, MSG,
+        PM_REMOVE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WNDCLASSW,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
         WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
       },
     },
@@ -428,6 +432,9 @@ mod win_repro {
       true
     };
 
+    if !view.unrel_topmost {
+      note(failures, format!("{label}: unrel lost WS_EX_TOPMOST"));
+    }
     if !view.ranks_known {
       note(
         failures,
@@ -436,10 +443,6 @@ mod win_repro {
         ),
       );
       return false;
-    }
-
-    if !view.unrel_topmost {
-      note(failures, format!("{label}: unrel lost WS_EX_TOPMOST"));
     }
     if view.unrel_above_game && !view.unrel_above_bar {
       note(
@@ -496,21 +499,181 @@ mod win_repro {
     false
   }
 
+  struct FullscreenHit {
+    hwnd: HWND,
+    class_name: String,
+  }
+
+  fn is_shell_or_desktop_class(class_name: &str) -> bool {
+    matches!(
+      class_name,
+      "Progman"
+        | "WorkerW"
+        | "Shell_TrayWnd"
+        | "Shell_SecondaryTrayWnd"
+        | "NotifyIconOverflowWindow"
+        | "EdgeUiInputTopWndClass"
+        | "DummyDwmListenerWindow"
+        | "MultitaskingViewFrame"
+        | "TaskSwitcherWnd"
+    )
+  }
+
+  fn is_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked: u32 = 0;
+    let ok = unsafe {
+      DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_CLOAKED,
+        (&mut cloaked as *mut u32).cast::<c_void>(),
+        size_of::<u32>() as u32,
+      )
+    };
+    ok.is_ok() && cloaked != 0
+  }
+
+  fn rects_overlap(a: RECT, b: RECT) -> bool {
+    a.left < b.right
+      && a.right > b.left
+      && a.top < b.bottom
+      && a.bottom > b.top
+  }
+
+  fn rect_covers_monitor(window: RECT, monitor: RECT) -> bool {
+    const TOL: i32 = 2;
+    window.left <= monitor.left + TOL
+      && window.top <= monitor.top + TOL
+      && window.right >= monitor.right - TOL
+      && window.bottom >= monitor.bottom - TOL
+      && window.right > window.left
+      && window.bottom > window.top
+  }
+
+  fn is_above(upper: HWND, lower: HWND) -> bool {
+    match (rank_of(upper), rank_of(lower)) {
+      (Some(upper), Some(lower)) => upper < lower,
+      _ => false,
+    }
+  }
+
+  /// Other visible, uncloaked, non-desktop windows that cover `monitor`
+  /// and overlap the bar. Progman is full-monitor on this machine and
+  /// must not count.
+  fn other_fullscreen_windows(
+    bar: HWND,
+    monitor: RECT,
+  ) -> Vec<FullscreenHit> {
+    let mut bar_rect = RECT::default();
+    if unsafe { GetWindowRect(bar, &mut bar_rect) }.is_err() {
+      return Vec::new();
+    }
+    let mut hits = Vec::new();
+    let mut cur = match unsafe { GetTopWindow(None) } {
+      Ok(hwnd) => hwnd,
+      Err(_) => return hits,
+    };
+    while !cur.0.is_null() {
+      let visible = unsafe { IsWindowVisible(cur) }.as_bool();
+      let iconic = unsafe { IsIconic(cur) }.as_bool();
+      if cur != bar && visible && !iconic && !is_cloaked(cur) {
+        let class_name = window_class(cur);
+        let mut window_rect = RECT::default();
+        if !is_shell_or_desktop_class(&class_name)
+          && unsafe { GetWindowRect(cur, &mut window_rect) }.is_ok()
+          && rects_overlap(window_rect, bar_rect)
+          && rect_covers_monitor(window_rect, monitor)
+        {
+          hits.push(FullscreenHit {
+            hwnd: cur,
+            class_name,
+          });
+        }
+      }
+      cur = match unsafe { GetWindow(cur, GW_HWNDNEXT) } {
+        Ok(next) => next,
+        Err(_) => break,
+      };
+    }
+    hits
+  }
+
+  fn format_hits(hits: &[FullscreenHit]) -> String {
+    if hits.is_empty() {
+      return "none".to_string();
+    }
+    hits
+      .iter()
+      .map(|hit| {
+        format!("{} class={}", hwnd_hex(hit.hwnd), hit.class_name)
+      })
+      .collect::<Vec<_>>()
+      .join("; ")
+  }
+
   fn check_bar_restored(
+    options: &ReproOptions,
     label: &str,
     bar: HWND,
     unrel: &SynthWindow,
+    monitor: RECT,
     failures: &mut Vec<String>,
   ) {
     let bar_top = is_topmost(bar);
     let unrel_top = is_topmost(unrel.hwnd);
+    let fg = unsafe { GetForegroundWindow() };
+    let mut focused = Vec::new();
+    let mut unfocused = Vec::new();
+    for hit in other_fullscreen_windows(bar, monitor) {
+      if hit.hwnd == fg {
+        focused.push(hit);
+      } else {
+        unfocused.push(hit);
+      }
+    }
     println!(
-      "after closing {label}: bar top={} rank={:?} unrel top={}",
+      "after closing {label}: bar top={} rank={:?} unrel top={} focused_fullscreen={} unfocused_fullscreen={}",
       u8::from(bar_top),
       rank_of(bar),
       u8::from(unrel_top),
+      format_hits(&focused),
+      format_hits(&unfocused),
     );
-    if bar_top {
+    // Fixed Zebar keeps the bar above a pre-existing unfocused fullscreen
+    // window (Moonlight on the live desktop). That is not a failure to
+    // restore. With no such window left, the bar must leave the topmost
+    // band. Baseline builds never promote, so they still must be
+    // non-topmost.
+    if options.mode == ReproMode::VerifyPass
+      && focused.is_empty()
+      && !unfocused.is_empty()
+    {
+      for hit in &unfocused {
+        if !is_above(bar, hit.hwnd) {
+          note(
+            failures,
+            format!(
+              "{label}: bar is not above remaining unfocused fullscreen {} class={}",
+              hwnd_hex(hit.hwnd),
+              hit.class_name
+            ),
+          );
+        }
+      }
+    } else if options.mode == ReproMode::VerifyPass && !focused.is_empty()
+    {
+      for hit in &focused {
+        if is_above(bar, hit.hwnd) {
+          note(
+            failures,
+            format!(
+              "{label}: focused fullscreen {} class={} does not cover bar",
+              hwnd_hex(hit.hwnd),
+              hit.class_name
+            ),
+          );
+        }
+      }
+    } else if bar_top {
       note(
         failures,
         format!(
@@ -599,7 +762,7 @@ mod win_repro {
 
       drop(game);
       pump_ms(FOCUS_SETTLE_MS);
-      check_bar_restored(label, bar, unrel, failures);
+      check_bar_restored(options, label, bar, unrel, mon, failures);
     }
 
     if options.mode == ReproMode::VerifyBaselineFail && !witnessed_baseline
