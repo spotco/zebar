@@ -373,12 +373,38 @@ pub fn reconcile_docked_bar_with_foreground(
   bar_hwnd: isize,
   foreground_hwnd: Option<isize>,
 ) -> DockedBarAction {
-  let excluded_bars: Vec<isize> = docked_bars()
+  reconcile_docked_bar_excluding(bar_hwnd, foreground_hwnd, &[])
+}
+
+/// Test-only reconciliation. `extra_excluded` HWNDs are ignored as
+/// fullscreen windows and as z-order anchors, the same way other
+/// registered docked bars are. Native tests pass fullscreen HWNDs that
+/// were already visible before the test created its own windows.
+#[cfg(test)]
+fn reconcile_docked_bar_with_foreground_excluding(
+  bar_hwnd: isize,
+  foreground_hwnd: Option<isize>,
+  extra_excluded: &[isize],
+) -> DockedBarAction {
+  reconcile_docked_bar_excluding(bar_hwnd, foreground_hwnd, extra_excluded)
+}
+
+fn reconcile_docked_bar_excluding(
+  bar_hwnd: isize,
+  foreground_hwnd: Option<isize>,
+  extra_excluded: &[isize],
+) -> DockedBarAction {
+  let mut excluded_bars: Vec<isize> = docked_bars()
     .lock()
     .unwrap_or_else(|poison| poison.into_inner())
     .iter()
     .copied()
     .collect();
+  for &hwnd in extra_excluded {
+    if !excluded_bars.contains(&hwnd) {
+      excluded_bars.push(hwnd);
+    }
+  }
 
   let Some(snapshot) =
     snapshot_for_bar(bar_hwnd, foreground_hwnd, &excluded_bars)
@@ -1490,6 +1516,31 @@ mod tests {
     }
   }
 
+  /// Visible fullscreen HWNDs already covering `probe`'s monitor.
+  ///
+  /// Call this before the test creates its own windows, then pass the
+  /// result to [`reconcile_docked_bar_with_foreground_excluding`].
+  fn ambient_fullscreen_hwnds(probe: HWND) -> Vec<isize> {
+    let probe_hwnd = probe.0 as isize;
+    let Some(snapshot) = snapshot_for_bar(probe_hwnd, None, &[probe_hwnd])
+    else {
+      return Vec::new();
+    };
+    snapshot
+      .windows_top_to_bottom
+      .iter()
+      .filter(|window| {
+        window.hwnd != probe_hwnd
+          && is_fullscreen_covering_monitor(
+            window,
+            &snapshot.monitor_rect,
+            &snapshot.monitor_rect,
+          )
+      })
+      .map(|window| window.hwnd)
+      .collect()
+  }
+
   #[test]
   fn native_hwnd_bar_rises_above_unfocused_normal_and_topmost_fullscreen_and_yields_when_focused(
   ) {
@@ -1500,6 +1551,7 @@ mod tests {
       true,
     );
     let mon = monitor_rect_for_window(probe.hwnd).expect("monitor rect");
+    let ambient = ambient_fullscreen_hwnds(probe.hwnd);
     drop(probe);
 
     let bar_rect =
@@ -1535,9 +1587,10 @@ mod tests {
           SetWindowPos(tiled.hwnd, normal_fs.hwnd, 0, 0, 0, 0, swp_flags);
         let _ = SetWindowPos(bar.hwnd, tiled.hwnd, 0, 0, 0, 0, swp_flags);
       }
-      let _ = reconcile_docked_bar_with_foreground(
+      let _ = reconcile_docked_bar_with_foreground_excluding(
         bar.raw(),
         Some(normal_fs.raw()),
+        &ambient,
       );
       assert!(
         window_is_above(normal_fs.raw(), bar.raw()),
@@ -1552,8 +1605,11 @@ mod tests {
         let _ =
           SetWindowPos(normal_fs.hwnd, tiled.hwnd, 0, 0, 0, 0, swp_flags);
       }
-      let _ =
-        reconcile_docked_bar_with_foreground(bar.raw(), Some(tiled.raw()));
+      let _ = reconcile_docked_bar_with_foreground_excluding(
+        bar.raw(),
+        Some(tiled.raw()),
+        &ambient,
+      );
       assert!(
         window_is_above(bar.raw(), normal_fs.raw()),
         "bar must appear above unfocused normal fullscreen game"
@@ -1569,9 +1625,10 @@ mod tests {
     }
 
     // Focus returns to normal fullscreen game -> game covers bar again.
-    let _ = reconcile_docked_bar_with_foreground(
+    let _ = reconcile_docked_bar_with_foreground_excluding(
       bar.raw(),
       Some(normal_fs.raw()),
+      &ambient,
     );
     assert!(window_is_above(normal_fs.raw(), bar.raw()));
     assert!(!is_window_topmost(bar.hwnd));
@@ -1593,9 +1650,10 @@ mod tests {
     }
 
     // Topmost game focused -> game covers bar.
-    let _ = reconcile_docked_bar_with_foreground(
+    let _ = reconcile_docked_bar_with_foreground_excluding(
       bar.raw(),
       Some(topmost_fs.raw()),
+      &ambient,
     );
     assert!(window_is_above(topmost_fs.raw(), bar.raw()));
     assert!(!is_window_topmost(bar.hwnd));
@@ -1603,8 +1661,11 @@ mod tests {
     // Focus moves away from topmost game to tiled window -> bar rises
     // between unrelated topmost and unfocused topmost game without
     // demoting either window.
-    let _ =
-      reconcile_docked_bar_with_foreground(bar.raw(), Some(tiled.raw()));
+    let _ = reconcile_docked_bar_with_foreground_excluding(
+      bar.raw(),
+      Some(tiled.raw()),
+      &ambient,
+    );
     assert!(
       window_is_above(bar.raw(), topmost_fs.raw()),
       "bar must appear above unfocused topmost fullscreen game"
@@ -1623,21 +1684,28 @@ mod tests {
     );
 
     // Topmost game refocused -> game covers bar again.
-    let _ = reconcile_docked_bar_with_foreground(
+    let _ = reconcile_docked_bar_with_foreground_excluding(
       bar.raw(),
       Some(topmost_fs.raw()),
+      &ambient,
     );
     assert!(window_is_above(topmost_fs.raw(), bar.raw()));
     assert!(!is_window_topmost(bar.hwnd));
 
     // Topmost game closes -> bar returns to normal (non-topmost) when no
     // fullscreen window remains on the monitor.
-    let _ =
-      reconcile_docked_bar_with_foreground(bar.raw(), Some(tiled.raw()));
+    let _ = reconcile_docked_bar_with_foreground_excluding(
+      bar.raw(),
+      Some(tiled.raw()),
+      &ambient,
+    );
     assert!(is_window_topmost(bar.hwnd));
     drop(topmost_fs);
-    let _ =
-      reconcile_docked_bar_with_foreground(bar.raw(), Some(tiled.raw()));
+    let _ = reconcile_docked_bar_with_foreground_excluding(
+      bar.raw(),
+      Some(tiled.raw()),
+      &ambient,
+    );
     assert!(
       !is_window_topmost(bar.hwnd),
       "bar must restore non-topmost normal z-order when no fullscreen remains"
@@ -1668,6 +1736,7 @@ mod tests {
       true,
     );
     let mon = monitor_rect_for_window(probe.hwnd).expect("monitor rect");
+    let ambient = ambient_fullscreen_hwnds(probe.hwnd);
     drop(probe);
 
     let bar_rect =
@@ -1697,8 +1766,11 @@ mod tests {
     );
 
     // Apply Zebar's reconciliation with tiled owning foreground.
-    let action =
-      reconcile_docked_bar_with_foreground(bar.raw(), Some(tiled.raw()));
+    let action = reconcile_docked_bar_with_foreground_excluding(
+      bar.raw(),
+      Some(tiled.raw()),
+      &ambient,
+    );
     assert!(matches!(
       action,
       DockedBarAction::PromoteAboveUnfocusedFullscreen { .. }
@@ -1724,6 +1796,7 @@ mod tests {
       true,
     );
     let mon = monitor_rect_for_window(probe.hwnd).expect("monitor rect");
+    let ambient = ambient_fullscreen_hwnds(probe.hwnd);
     drop(probe);
 
     let bar_rect =
@@ -1748,9 +1821,10 @@ mod tests {
     // Maximized window in working area + smaller floating window
     // overlapping the top strip must NOT promote a zOrder:normal
     // docked bar to topmost.
-    let action = reconcile_docked_bar_with_foreground(
+    let action = reconcile_docked_bar_with_foreground_excluding(
       bar.raw(),
       Some(maximized_like.raw()),
+      &ambient,
     );
     assert_eq!(action, DockedBarAction::NoOp);
     assert!(!is_window_topmost(bar.hwnd));
@@ -1764,9 +1838,10 @@ mod tests {
       let _ = SetWindowPos(near_fs.hwnd, HWND_TOP, 0, 0, 0, 0, swp_flags);
       let _ = SetWindowPos(bar.hwnd, near_fs.hwnd, 0, 0, 0, 0, swp_flags);
     }
-    let action = reconcile_docked_bar_with_foreground(
+    let action = reconcile_docked_bar_with_foreground_excluding(
       bar.raw(),
       Some(maximized_like.raw()),
+      &ambient,
     );
     assert!(matches!(
       action,
@@ -1898,6 +1973,7 @@ mod tests {
       true,
     );
     let mon = monitor_rect_for_window(probe.hwnd).expect("monitor rect");
+    let ambient = ambient_fullscreen_hwnds(probe.hwnd);
     drop(probe);
 
     let bar_rect =
@@ -1938,8 +2014,11 @@ mod tests {
       "setup must place the bar above the unrelated topmost window"
     );
 
-    let action =
-      reconcile_docked_bar_with_foreground(bar.raw(), Some(tiled.raw()));
+    let action = reconcile_docked_bar_with_foreground_excluding(
+      bar.raw(),
+      Some(tiled.raw()),
+      &ambient,
+    );
     assert!(
       matches!(
         action,
