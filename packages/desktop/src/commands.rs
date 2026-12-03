@@ -244,6 +244,11 @@ pub async fn stop_all_preview_widgets(
 /// sets the z-order of the window to be above the menu bar.
 #[tauri::command]
 pub fn set_always_on_top(window: Window) -> anyhow::Result<(), String> {
+  #[cfg(target_os = "windows")]
+  if let Ok(hwnd) = window.hwnd() {
+    crate::common::windows::unregister_docked_bar(hwnd.0 as isize);
+  }
+
   #[cfg(target_os = "macos")]
   let res = window.set_above_menu_bar();
 

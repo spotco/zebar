@@ -387,6 +387,18 @@ impl WidgetFactory {
 
           Some(handle.0 as isize)
         };
+
+        if crate::common::windows::should_manage_docked_bar_z_order(
+          placement.dock_to_edge.enabled,
+          &widget_config.z_order,
+        ) {
+          if let Some(handle) = state.window_handle {
+            crate::common::windows::register_docked_bar(handle);
+            let _ = window.run_on_main_thread(move || {
+              crate::common::windows::install_docked_bar_subclass(handle);
+            });
+          }
+        }
       }
 
       {
